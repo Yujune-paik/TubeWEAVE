@@ -1,0 +1,4 @@
+pattern_id,type,ch0,ch1,ch2,duration_base
+
+1,dense,80,70,0,1500
+2,sparse,73,70,0,2000
