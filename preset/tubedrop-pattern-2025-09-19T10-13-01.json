@@ -1,0 +1,88 @@
+{
+  "tubeLengthCm": 101,
+  "segments": [
+    {
+      "startCm": 10,
+      "endCm": 23,
+      "densityLevel": 10
+    },
+    {
+      "startCm": 23,
+      "endCm": 36,
+      "densityLevel": 7
+    },
+    {
+      "startCm": 36,
+      "endCm": 49,
+      "densityLevel": 3
+    },
+    {
+      "startCm": 49,
+      "endCm": 62,
+      "densityLevel": 3
+    },
+    {
+      "startCm": 62,
+      "endCm": 75,
+      "densityLevel": 7
+    },
+    {
+      "startCm": 75,
+      "endCm": 88,
+      "densityLevel": 10
+    }
+  ],
+  "ehdSteps": [
+    {
+      "ch0": 0,
+      "ch1": 70,
+      "duration": 1250
+    },
+    {
+      "ch0": 87,
+      "ch1": 70,
+      "duration": 1625
+    },
+    {
+      "ch0": 83,
+      "ch1": 70,
+      "duration": 1625
+    },
+    {
+      "ch0": 78,
+      "ch1": 70,
+      "duration": 1625
+    },
+    {
+      "ch0": 78,
+      "ch1": 70,
+      "duration": 1625
+    },
+    {
+      "ch0": 83,
+      "ch1": 70,
+      "duration": 1625
+    },
+    {
+      "ch0": 87,
+      "ch1": 70,
+      "duration": 1625
+    },
+    {
+      "ch0": 0,
+      "ch1": 70,
+      "duration": 1625
+    }
+  ],
+  "calibration": {
+    "denseCh0": 87,
+    "denseDuration": 800,
+    "denseResistance": 0.135,
+    "sparseCh0": 75,
+    "sparseDuration": 1300,
+    "sparseResistance": 0.05,
+    "ch1": 70,
+    "feedSpeed": 80
+  },
+  "timestamp": "2025-09-19T10:13:01.022Z"
+}

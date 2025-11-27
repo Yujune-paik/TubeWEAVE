@@ -1,0 +1,827 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FiberDrops</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 16px; }
+    h1 { font-size: 18px; margin: 0 0 12px; }
+    .row { display: flex; align-items: center; gap: 12px; margin: 8px 0; }
+    .row label { width: 52px; font-weight: 600; }
+    input[type="range"] { width: 260px; }
+    .top { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+    #log { white-space: pre-line; background: #f6f6f6; padding: 8px; border-radius: 6px; height: 120px; overflow: auto; font-size: 12px; }
+    button { padding: 6px 10px; }
+    .ok { color: #0a7; }
+    .err { color: #c33; }
+    .main { display: block; gap: 16px; }
+    .left-panel { flex: none; }
+    .right-panel { flex: none; margin-top: 12px; }
+    .timeline { border: 1px solid #ddd; border-radius: 6px; padding: 8px; margin: 8px 0; }
+    .timeline, .timeline * { user-select: none; }
+    .timeline-row { display: flex; align-items: center; margin: 4px 0; height: 32px; }
+    .timeline-label { width: 40px; font-weight: 600; }
+    .timeline-track { flex: 1; height: 24px; background: #f0f0f0; border-radius: 4px; position: relative; margin: 0 8px; }
+    .timeline-segment { position: absolute; height: 20px; top: 2px; border-radius: 3px; cursor: move; min-width: 20px; border: 2px solid transparent; }
+    .timeline-segment:hover { border-color: #333; }
+    .timeline-segment.selected { border-color: #000; box-shadow: 0 0 4px rgba(0,0,0,0.3); }
+    .timeline-segment.r { background: #ff6b6b; }
+    .timeline-segment.g { background: #51cf66; }
+    .timeline-segment.b { background: #339af0; }
+    .timeline-cursor { position: absolute; top: 0; width: 2px; height: 100%; background: #000; pointer-events: none; }
+    .timeline-track { cursor: crosshair; }
+    .segment-handle { position: absolute; top: 0; width: 6px; height: 100%; background: rgba(0,0,0,0.3); cursor: ew-resize; z-index: 2; }
+    .segment-handle.left { left: -3px; }
+    .segment-handle.right { right: -3px; }
+    .timeline-grid { position: absolute; top: 0; left: 0; right: 0; height: 100%; pointer-events: none; }
+    .grid-line { position: absolute; top: 0; height: 100%; width: 1px; background: rgba(0,0,0,0.1); }
+    .grid-label { position: absolute; top: -16px; font-size: 10px; color: #666; }
+    .controls-disabled { opacity: 0.5; pointer-events: none; }
+    .playback-controls { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+    .current-values { display: flex; gap: 16px; margin: 8px 0; }
+    .current-value { padding: 4px 8px; background: #f8f9fa; border-radius: 4px; font-size: 12px; }
+    input[type="file"] { margin: 8px 0; }
+    .seg-tag { position: absolute; top: -14px; right: 0; font-size: 10px; color: #333; pointer-events: none; z-index: 1; }
+  </style>
+</head>
+<body>
+  <h1>FiberDrops</h1>
+  <div class="top">
+    <input id="wsurl" placeholder="ws://ESP32_IP:81" size="28" />
+    <button id="connect">Connect</button>
+    <button id="offall">OFF ALL</button>
+    <input type="file" id="jsonFile" accept=".json" />
+    <button id="exportJson">Export JSON</button>
+    <span id="status">disconnected</span>
+  </div>
+
+  <div class="main">
+    <div class="left-panel">
+      <h3>Manual Control</h3>
+      <div id="controls"></div>
+    </div>
+    <div class="right-panel">
+      <h3>Timeline Editor</h3>
+      <div id="timeline"></div>
+      <div class="playback-controls">
+        <button id="play">Play</button>
+        <button id="pause">Pause</button>
+        <button id="stop">Stop</button>
+        <input type="range" id="seek" min="0" max="100" value="0" style="width: 200px;" />
+        <span id="timeDisplay">0:00 / 0:00</span>
+        <input type="number" id="speed" min="0.1" max="3" step="0.1" value="1" style="width: 60px;" />
+        <span>Speed</span>
+        <label style="display:flex;align-items:center;gap:6px;margin-left:8px;">
+          <input type="checkbox" id="loopMode" />
+          <span>Loop</span>
+        </label>
+        <input type="number" id="timelineLength" min="1000" max="60000" step="1000" value="10000" style="width: 80px;" />
+        <span>Length(ms)</span>
+        <span style="margin-left:12px;">High</span>
+        <input type="range" id="levelHigh" min="0" max="100" value="80" style="width: 120px;" />
+        <input type="number" id="levelHighNum" min="0" max="100" value="80" style="width: 60px;" />
+        <span>Low</span>
+        <input type="range" id="levelLow" min="0" max="100" value="73" style="width: 120px;" />
+        <input type="number" id="levelLowNum" min="0" max="100" value="73" style="width: 60px;" />
+      </div>
+      <div class="current-values">
+        <div class="current-value">R: <span id="currentR">0%</span></div>
+        <div class="current-value">G: <span id="currentG">0%</span></div>
+        <div class="current-value">B: <span id="currentB">0%</span></div>
+      </div>
+    </div>
+  </div>
+
+  <h3>Log</h3>
+  <div id="log"></div>
+
+  <script>
+    const statusEl = document.getElementById('status');
+    const logEl = document.getElementById('log');
+    const wsUrlEl = document.getElementById('wsurl');
+    const controlsEl = document.getElementById('controls');
+    const timelineEl = document.getElementById('timeline');
+    const jsonFileEl = document.getElementById('jsonFile');
+    const exportJsonBtn = document.getElementById('exportJson');
+    const playBtn = document.getElementById('play');
+    const pauseBtn = document.getElementById('pause');
+    const stopBtn = document.getElementById('stop');
+    const seekEl = document.getElementById('seek');
+    const timeDisplayEl = document.getElementById('timeDisplay');
+    const speedEl = document.getElementById('speed');
+    const loopModeEl = document.getElementById('loopMode');
+    const currentREl = document.getElementById('currentR');
+    const currentGEl = document.getElementById('currentG');
+    const currentBEl = document.getElementById('currentB');
+    const timelineLengthEl = document.getElementById('timelineLength');
+    const levelHighEl = document.getElementById('levelHigh');
+    const levelHighNumEl = document.getElementById('levelHighNum');
+    const levelLowEl = document.getElementById('levelLow');
+    const levelLowNumEl = document.getElementById('levelLowNum');
+    const connectBtn = document.getElementById('connect');
+    const offAllBtn = document.getElementById('offall');
+
+    // Build 3 paired controls: (0,1), (2,3), (4,5)
+    // Even: slider + number (0-100) variable; Odd: fixed 70%
+    const FIXED_PERCENT = 85;
+    const pairs = [ [0,1], [2,3], [4,5] ];
+    const controls = [];
+    let currentData = null;
+    let isPlaying = false;
+    let playStartTime = 0;
+    let playPauseTime = 0;
+    let animationId = null;
+    let lastSentValues = { 0: -1, 1: -1, 2: -1, 3: -1, 4: -1, 5: -1 };
+    let selectedSegment = null;
+    let isDragging = false;
+    let dragStartX = 0;
+    let dragStartLeft = 0;
+    let dragStartWidth = 0;
+    let isResizing = false;
+    let resizeHandle = null;
+    const SNAP_MS = 500; // 0.5s snapping
+    let HIGH_LEVEL = 80;
+    let LOW_LEVEL = 73;
+
+    function snapMs(ms) {
+      return Math.round(ms / SNAP_MS) * SNAP_MS;
+    }
+
+    pairs.forEach(([evenCh, oddCh]) => {
+      const row = document.createElement('div');
+      row.className = 'row';
+
+      const label = document.createElement('label');
+      label.textContent = `EHD${evenCh}/${oddCh}`;
+
+      const range = document.createElement('input');
+      range.type = 'range';
+      range.min = 0; range.max = 100; range.value = 0;
+
+      const num = document.createElement('input');
+      num.type = 'number';
+      num.min = 0; num.max = 100; num.value = 0; num.style.width = '64px';
+
+      const evenVal = document.createElement('span');
+      evenVal.textContent = '0%';
+
+      const btn80 = document.createElement('button');
+      btn80.textContent = '80%';
+      btn80.title = `EHD${evenCh}/${oddCh} を 80%/70% に設定`;
+      const btn73 = document.createElement('button');
+      btn73.textContent = '73%';
+      btn73.title = `EHD${evenCh}/${oddCh} を 73%/70% に設定`;
+
+      row.appendChild(label);
+      row.appendChild(range);
+      row.appendChild(num);
+      row.appendChild(evenVal);
+      row.appendChild(btn80);
+      row.appendChild(btn73);
+      controlsEl.appendChild(row);
+
+      controls.push({ evenCh, oddCh, range, num, evenVal, btn80, btn73 });
+    });
+
+    let ws = null;
+    function log(msg, cls='') {
+      const t = new Date().toLocaleTimeString();
+      const line = `[${t}] ${msg}`;
+      const div = document.createElement('div');
+      if (cls) div.className = cls;
+      div.textContent = line;
+      logEl.appendChild(div);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function setStatus(txt, ok=false) {
+      statusEl.textContent = txt;
+      statusEl.className = ok ? 'ok' : 'err';
+    }
+
+    function connect() {
+      const url = wsUrlEl.value.trim();
+      if (!url) { alert('ws://<ESP32_IP>:81 を入力してください'); return; }
+      try { if (ws) ws.close(); } catch {}
+      ws = new WebSocket(url);
+      ws.onopen = () => { setStatus('connected', true); log('WS connected', 'ok'); };
+      ws.onclose = () => { setStatus('disconnected', false); log('WS disconnected'); };
+      ws.onerror = (e) => { setStatus('error', false); log('WS error', 'err'); };
+      ws.onmessage = (ev) => { /* optional: log(ev.data); */ };
+    }
+
+    function send(obj) {
+      if (!ws || ws.readyState !== 1) return;
+      const s = JSON.stringify(obj);
+      ws.send(s); // send immediately to avoid dropping pair messages
+    }
+
+    function applyPair(evenCh, oddCh, percent){
+      const p = Math.max(0, Math.min(100, Number(percent)||0));
+      const oddP = (p > 0) ? FIXED_PERCENT : 0;
+      // Send even variable
+      send({ type: 'control', cmd: 'set', ch: evenCh, percent: p });
+      // Enforce odd fixed or zero when even is zero
+      send({ type: 'control', cmd: 'set', ch: oddCh, percent: oddP });
+      return oddP;
+    }
+
+    function sendIfChanged(ch, percent) {
+      if (lastSentValues[ch] !== percent) {
+        send({ type: 'control', cmd: 'set', ch: ch, percent: percent });
+        lastSentValues[ch] = percent;
+      }
+    }
+
+    function getCurrentValuesAtTime(t) {
+      if (!currentData || !currentData.segments) return { r: 0, g: 0, b: 0 };
+
+      const r = getValueAtTime(t, 'r');
+      const g = getValueAtTime(t, 'g');
+      const b = getValueAtTime(t, 'b');
+      return { r, g, b };
+    }
+
+    function getValueAtTime(t, channel) {
+      if (!currentData || !currentData.segments) return 0;
+
+      let bestStart = -1;
+      let bestVal = 0;
+      for (let i = 0; i < currentData.segments.length; i++) {
+        const seg = currentData.segments[i];
+        const val = Number(seg[channel] || 0);
+        if (val > 0 && t >= seg.startMs && t < seg.endMs) {
+          if (seg.startMs >= bestStart) {
+            bestStart = seg.startMs;
+            bestVal = val;
+          }
+        }
+      }
+      return bestVal;
+    }
+
+    function initTimelineData() {
+      if (!currentData) {
+        currentData = {
+          version: 1,
+          timelineMs: 10000,
+          segments: []
+        };
+      }
+    }
+
+    // Ensure all segment values are 0 or 73 or 80, and times are within bounds
+    function normalizeBinary() {
+      if (!currentData || !currentData.segments) return;
+      currentData.segments.forEach(seg => {
+        const norm = v => (v >= HIGH_LEVEL ? HIGH_LEVEL : (v >= LOW_LEVEL ? LOW_LEVEL : 0));
+        seg.r = norm(seg.r || 0);
+        seg.g = norm(seg.g || 0);
+        seg.b = norm(seg.b || 0);
+        seg.startMs = Math.max(0, Math.min(seg.startMs, currentData.timelineMs));
+        seg.endMs = Math.max(0, Math.min(seg.endMs, currentData.timelineMs));
+        if (seg.endMs < seg.startMs) {
+          const t = seg.startMs; seg.startMs = seg.endMs; seg.endMs = t;
+        }
+      });
+    }
+
+    // Check if [startMs, endMs) overlaps an existing segment in the same color
+    function hasOverlap(color, startMs, endMs, excludeIndex) {
+      if (!currentData || !currentData.segments) return false;
+      for (let i = 0; i < currentData.segments.length; i++) {
+        if (i === excludeIndex) continue;
+        const s = currentData.segments[i];
+        const active = (s[color] || 0) > 0;
+        if (!active) continue;
+        if (!(endMs <= s.startMs || startMs >= s.endMs)) return true;
+      }
+      return false;
+    }
+
+    function updateTimeline() {
+      timelineEl.innerHTML = '';
+      initTimelineData();
+      normalizeBinary();
+
+      const colors = ['r', 'g', 'b'];
+      const colorNames = ['R', 'G', 'B'];
+
+      colors.forEach((color, i) => {
+        const row = document.createElement('div');
+        row.className = 'timeline-row';
+
+        const label = document.createElement('div');
+        label.className = 'timeline-label';
+        label.textContent = colorNames[i];
+
+        const track = document.createElement('div');
+        track.className = 'timeline-track';
+        track.style.position = 'relative';
+        track.dataset.color = color;
+
+        // Add grid
+        const grid = document.createElement('div');
+        grid.className = 'timeline-grid';
+        for (let i = 0; i <= 10; i++) {
+          const line = document.createElement('div');
+          line.className = 'grid-line';
+          line.style.left = (i * 10) + '%';
+          if (i % 2 === 0) {
+            const label = document.createElement('div');
+            label.className = 'grid-label';
+            label.textContent = Math.round((i / 10) * currentData.timelineMs / 1000) + 's';
+            label.style.left = (i * 10) + '%';
+            line.appendChild(label);
+          }
+          grid.appendChild(line);
+        }
+        track.appendChild(grid);
+
+        // Add segments
+        currentData.segments.forEach((seg, segIndex) => {
+          if (seg[color] > 0) {
+            const segment = document.createElement('div');
+            segment.className = `timeline-segment ${color}`;
+            segment.dataset.segIndex = segIndex;
+            segment.dataset.color = color;
+            const startPct = (seg.startMs / currentData.timelineMs) * 100;
+            const widthPct = ((seg.endMs - seg.startMs) / currentData.timelineMs) * 100;
+            segment.style.left = startPct + '%';
+            segment.style.width = widthPct + '%';
+            segment.title = `${color.toUpperCase()}: ${seg[color]}% (${seg.startMs}-${seg.endMs}ms)`;
+            // Visual intensity: 80% darker, 73% lighter
+            segment.style.opacity = (seg[color] >= HIGH_LEVEL) ? '0.95' : (seg[color] > 0 ? '0.65' : '0.3');
+            // Add small label
+            const tag = document.createElement('div');
+            tag.className = 'seg-tag';
+            tag.textContent = `${seg[color]}%`;
+            segment.appendChild(tag);
+
+            // Apply selection style if selected
+            if (selectedSegment && selectedSegment.segIndex === segIndex && selectedSegment.color === color) {
+              segment.classList.add('selected');
+            }
+
+            // Add resize handles
+            const leftHandle = document.createElement('div');
+            leftHandle.className = 'segment-handle left';
+            const rightHandle = document.createElement('div');
+            rightHandle.className = 'segment-handle right';
+            segment.appendChild(leftHandle);
+            segment.appendChild(rightHandle);
+
+            // Event listeners
+            segment.addEventListener('mousedown', (e) => handleSegmentMouseDown(e, segIndex, color));
+            segment.addEventListener('dblclick', (e) => toggleSegmentValue(segIndex, color));
+            leftHandle.addEventListener('mousedown', (e) => handleResizeMouseDown(e, segIndex, 'left'));
+            rightHandle.addEventListener('mousedown', (e) => handleResizeMouseDown(e, segIndex, 'right'));
+
+            track.appendChild(segment);
+          }
+        });
+
+        // Track click to add new segment
+        track.addEventListener('click', (e) => handleTrackClick(e, color));
+
+        row.appendChild(label);
+        row.appendChild(track);
+        timelineEl.appendChild(row);
+      });
+
+      timelineLengthEl.value = currentData.timelineMs;
+    }
+
+    function toggleSegmentValue(segIndex, color) {
+      const seg = currentData.segments[segIndex];
+      const curr = Number(seg[color] || 0);
+      // Toggle strictly between configured HIGH/LOW (0 -> HIGH)
+      if (curr === HIGH_LEVEL) seg[color] = LOW_LEVEL; else seg[color] = HIGH_LEVEL;
+      // keep selection on the same segment/color
+      selectedSegment = { segIndex, color };
+      updateTimeline();
+    }
+
+    function handleSegmentMouseDown(e, segIndex, color) {
+      e.stopPropagation();
+      e.preventDefault();
+      // If this is part of a double-click sequence, don't start drag
+      if (e.detail && e.detail >= 2) {
+        return;
+      }
+      selectedSegment = { segIndex, color };
+      isDragging = true;
+      dragStartX = e.clientX;
+
+      const segment = e.target.closest('.timeline-segment');
+      const track = segment.parentElement;
+      const trackRect = track.getBoundingClientRect();
+      const segmentRect = segment.getBoundingClientRect();
+
+      dragStartLeft = segmentRect.left - trackRect.left;
+      dragStartWidth = segmentRect.width;
+
+      document.addEventListener('mousemove', handleSegmentMouseMove);
+      document.addEventListener('mouseup', handleSegmentMouseUp);
+    }
+
+    function handleResizeMouseDown(e, segIndex, handle) {
+      e.stopPropagation();
+      e.preventDefault();
+      const segmentEl = e.target.closest('.timeline-segment');
+      const color = segmentEl ? segmentEl.dataset.color : null;
+      selectedSegment = { segIndex, color, handle };
+      isResizing = true;
+      resizeHandle = handle;
+      dragStartX = e.clientX;
+
+      const segment = e.target.closest('.timeline-segment');
+      const track = segment.parentElement;
+      const trackRect = track.getBoundingClientRect();
+      const segmentRect = segment.getBoundingClientRect();
+
+      dragStartLeft = segmentRect.left - trackRect.left;
+      dragStartWidth = segmentRect.width;
+
+      document.addEventListener('mousemove', handleResizeMouseMove);
+      document.addEventListener('mouseup', handleResizeMouseUp);
+    }
+
+    function handleTrackClick(e, color) {
+      if (e.target.classList.contains('timeline-segment') || e.target.classList.contains('segment-handle')) return;
+
+      const track = e.target.closest('.timeline-track');
+      const trackRect = track.getBoundingClientRect();
+      const x = e.clientX - trackRect.left;
+      const pct = x / trackRect.width;
+      const time = pct * currentData.timelineMs;
+
+      const startMsRaw = Math.max(0, time - 1000);
+      const endMsRaw = Math.min(currentData.timelineMs, time + 1000);
+      let startMs = snapMs(startMsRaw);
+      let endMs = snapMs(endMsRaw);
+      if (endMs <= startMs) endMs = Math.min(currentData.timelineMs, startMs + SNAP_MS);
+      if (hasOverlap(color, startMs, endMs, -1)) {
+        log('重なり防止: この位置には配置できません', 'err');
+        return;
+      }
+
+      // Add new segment (AltKey=73, otherwise 80)
+      const value = e.altKey ? LOW_LEVEL : HIGH_LEVEL;
+      const newSegment = { startMs, endMs, r: 0, g: 0, b: 0 };
+      newSegment[color] = value;
+
+      currentData.segments.push(newSegment);
+      updateTimeline();
+    }
+
+    function handleSegmentMouseMove(e) {
+      if (!isDragging || !selectedSegment) return;
+
+      const dx = e.clientX - dragStartX;
+      const track = document.querySelector(`[data-color="${selectedSegment.color}"]`);
+      const trackRect = track.getBoundingClientRect();
+      const newLeft = Math.max(0, Math.min(trackRect.width - dragStartWidth, dragStartLeft + dx));
+      let newStartMs = (newLeft / trackRect.width) * currentData.timelineMs;
+      let duration = currentData.segments[selectedSegment.segIndex].endMs - currentData.segments[selectedSegment.segIndex].startMs;
+      duration = Math.max(SNAP_MS, snapMs(duration));
+      newStartMs = Math.max(0, Math.min(currentData.timelineMs - duration, snapMs(newStartMs)));
+      const newEndMs = newStartMs + duration;
+
+      if (hasOverlap(selectedSegment.color, newStartMs, newEndMs, selectedSegment.segIndex)) return;
+      currentData.segments[selectedSegment.segIndex].startMs = newStartMs;
+      currentData.segments[selectedSegment.segIndex].endMs = newEndMs;
+
+      updateTimeline();
+    }
+
+    function handleResizeMouseMove(e) {
+      if (!isResizing || !selectedSegment) return;
+
+      const dx = e.clientX - dragStartX;
+      const track = document.querySelector(`[data-color="${selectedSegment.color}"]`);
+      const trackRect = track.getBoundingClientRect();
+      const seg = currentData.segments[selectedSegment.segIndex];
+
+      if (resizeHandle === 'left') {
+        const newLeft = Math.max(0, Math.min(dragStartLeft + dx, dragStartLeft + dragStartWidth - 100));
+        let newStartMs = (newLeft / trackRect.width) * currentData.timelineMs;
+        newStartMs = snapMs(newStartMs);
+        newStartMs = Math.min(newStartMs, seg.endMs - SNAP_MS);
+        if (hasOverlap(selectedSegment.color, newStartMs, seg.endMs, selectedSegment.segIndex)) return;
+        seg.startMs = newStartMs;
+      } else {
+        const newRight = Math.max(dragStartLeft + 100, Math.min(trackRect.width, dragStartLeft + dragStartWidth + dx));
+        let newEndMs = (newRight / trackRect.width) * currentData.timelineMs;
+        newEndMs = snapMs(newEndMs);
+        newEndMs = Math.max(newEndMs, seg.startMs + SNAP_MS);
+        if (hasOverlap(selectedSegment.color, seg.startMs, newEndMs, selectedSegment.segIndex)) return;
+        seg.endMs = newEndMs;
+      }
+
+      updateTimeline();
+    }
+
+    function handleSegmentMouseUp() {
+      isDragging = false;
+      // keep selection
+      document.removeEventListener('mousemove', handleSegmentMouseMove);
+      document.removeEventListener('mouseup', handleSegmentMouseUp);
+      updateTimeline();
+    }
+
+    function handleResizeMouseUp() {
+      isResizing = false;
+      selectedSegment = null;
+      resizeHandle = null;
+      document.removeEventListener('mousemove', handleResizeMouseMove);
+      document.removeEventListener('mouseup', handleResizeMouseUp);
+    }
+
+    function updatePlayback() {
+      if (!isPlaying || !currentData) return;
+
+      const now = performance.now();
+      const elapsed = (now - playStartTime) * speedEl.value;
+      let currentTime = playPauseTime + elapsed;
+      if (currentTime >= currentData.timelineMs) {
+        if (loopModeEl.checked) {
+          // wrap around while maintaining fractional remainder for smoothness
+          currentTime = currentTime % currentData.timelineMs;
+          // reset base so elapsedは0から再スタート
+          playStartTime = now;
+          playPauseTime = currentTime;
+        } else {
+          stop();
+          return;
+        }
+      }
+
+      const values = getCurrentValuesAtTime(currentTime);
+
+      // Send R channel
+      sendIfChanged(0, values.r);
+      sendIfChanged(1, values.r > 0 ? FIXED_PERCENT : 0);
+
+      // Send G channel
+      sendIfChanged(2, values.g);
+      sendIfChanged(3, values.g > 0 ? FIXED_PERCENT : 0);
+
+      // Send B channel
+      sendIfChanged(4, values.b);
+      sendIfChanged(5, values.b > 0 ? FIXED_PERCENT : 0);
+
+      // Update UI
+      currentREl.textContent = values.r + '%';
+      currentGEl.textContent = values.g + '%';
+      currentBEl.textContent = values.b + '%';
+
+      const seekPercent = (currentTime / currentData.timelineMs) * 100;
+      seekEl.value = seekPercent;
+      timeDisplayEl.textContent = formatTime(currentTime) + ' / ' + formatTime(currentData.timelineMs);
+
+      animationId = requestAnimationFrame(updatePlayback);
+    }
+
+    function formatTime(ms) {
+      const s = Math.floor(ms / 1000);
+      const m = Math.floor(s / 60);
+      return `${m}:${(s % 60).toString().padStart(2, '0')}`;
+    }
+
+    function play() {
+      if (!currentData) { alert('JSONを読み込んでください'); return; }
+      if (!ws || ws.readyState !== 1) { alert('ESP32に接続してください'); return; }
+
+      isPlaying = true;
+      playStartTime = performance.now();
+      playBtn.disabled = true;
+      pauseBtn.disabled = false;
+      stopBtn.disabled = false;
+      controlsEl.classList.add('controls-disabled');
+      updatePlayback();
+    }
+
+    function pause() {
+      isPlaying = false;
+      playPauseTime += (performance.now() - playStartTime) * speedEl.value;
+      playBtn.disabled = false;
+      pauseBtn.disabled = true;
+      if (animationId) {
+        cancelAnimationFrame(animationId);
+        animationId = null;
+      }
+    }
+
+    function stop() {
+      isPlaying = false;
+      playPauseTime = 0;
+      playBtn.disabled = false;
+      pauseBtn.disabled = true;
+      stopBtn.disabled = true;
+      controlsEl.classList.remove('controls-disabled');
+      if (animationId) {
+        cancelAnimationFrame(animationId);
+        animationId = null;
+      }
+
+      // Send all zeros
+      for (let ch = 0; ch < 6; ch++) {
+        sendIfChanged(ch, 0);
+      }
+
+      currentREl.textContent = '0%';
+      currentGEl.textContent = '0%';
+      currentBEl.textContent = '0%';
+      seekEl.value = 0;
+      timeDisplayEl.textContent = '0:00 / ' + formatTime(currentData ? currentData.timelineMs : 0);
+    }
+
+    controls.forEach(({ evenCh, oddCh, range, num, evenVal, btn80, btn73 }) => {
+      function syncFromRange(){
+        num.value = range.value;
+        evenVal.textContent = range.value + '%';
+        applyPair(evenCh, oddCh, range.value);
+      }
+      function syncFromNum(){
+        const v = Math.max(0, Math.min(100, Number(num.value)||0));
+        num.value = v;
+        range.value = v;
+        evenVal.textContent = v + '%';
+        applyPair(evenCh, oddCh, v);
+      }
+      range.addEventListener('input', syncFromRange);
+      num.addEventListener('change', syncFromNum);
+      num.addEventListener('input', () => {
+        // live feedback and send continuously for smoother control
+        const v = Math.max(0, Math.min(100, Number(num.value)||0));
+        evenVal.textContent = v + '%';
+        applyPair(evenCh, oddCh, v);
+      });
+
+      // Pair presets
+      function applyPreset(p){
+        range.value = p; num.value = p; evenVal.textContent = p + '%';
+        applyPair(evenCh, oddCh, p);
+      }
+      btn80.addEventListener('click', () => applyPreset(80));
+      btn73.addEventListener('click', () => applyPreset(73));
+    });
+
+    connectBtn.addEventListener('click', connect);
+
+    // JSON file handling
+    jsonFileEl.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        try {
+          const data = JSON.parse(e.target.result);
+          currentData = data;
+          updateTimeline();
+          log('JSON loaded: ' + (data.segments ? data.segments.length : 0) + ' segments', 'ok');
+        } catch (err) {
+          log('JSON parse error: ' + err.message, 'err');
+        }
+      };
+      reader.readAsText(file);
+    });
+
+    exportJsonBtn.addEventListener('click', () => {
+      if (!currentData) { alert('データがありません'); return; }
+
+      const blob = new Blob([JSON.stringify(currentData, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'fiberdrops-pattern-' + new Date().toISOString().slice(0, 19).replace(/:/g, '-') + '.json';
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    // Playback controls
+    playBtn.addEventListener('click', play);
+    pauseBtn.addEventListener('click', pause);
+    stopBtn.addEventListener('click', stop);
+
+    seekEl.addEventListener('input', () => {
+      if (!currentData) return;
+      const seekTime = (seekEl.value / 100) * currentData.timelineMs;
+      playPauseTime = seekTime;
+      if (!isPlaying) {
+        const values = getCurrentValuesAtTime(seekTime);
+        currentREl.textContent = values.r + '%';
+        currentGEl.textContent = values.g + '%';
+        currentBEl.textContent = values.b + '%';
+      }
+    });
+
+    // Timeline editing controls
+    // addSegmentBtn.addEventListener('click', () => {
+    //   initTimelineData();
+    //   const newSegment = {
+    //     startMs: 0,
+    //     endMs: 2000,
+    //     r: 80,
+    //     g: 0,
+    //     b: 0
+    //   };
+    //   currentData.segments.push(newSegment);
+    //   updateTimeline();
+    // });
+
+    // deleteSegmentBtn.addEventListener('click', () => {
+    //   if (selectedSegment) {
+    //     currentData.segments.splice(selectedSegment.segIndex, 1);
+    //     selectedSegment = null;
+    //     updateTimeline();
+    //   }
+    // });
+
+    timelineLengthEl.addEventListener('change', () => {
+      if (currentData) {
+        currentData.timelineMs = Number(timelineLengthEl.value);
+        updateTimeline();
+      }
+    });
+
+    // High/Low level controls wiring
+    function syncHigh(fromRange) {
+      const v = Math.max(0, Math.min(100, Number(fromRange ? levelHighEl.value : levelHighNumEl.value) || 0));
+      HIGH_LEVEL = v;
+      levelHighEl.value = v;
+      levelHighNumEl.value = v;
+      if (LOW_LEVEL > HIGH_LEVEL) { LOW_LEVEL = HIGH_LEVEL; levelLowEl.value = LOW_LEVEL; levelLowNumEl.value = LOW_LEVEL; }
+      normalizeBinary();
+      updateTimeline();
+    }
+    function syncLow(fromRange) {
+      const v = Math.max(0, Math.min(100, Number(fromRange ? levelLowEl.value : levelLowNumEl.value) || 0));
+      LOW_LEVEL = v;
+      levelLowEl.value = v;
+      levelLowNumEl.value = v;
+      if (LOW_LEVEL > HIGH_LEVEL) { HIGH_LEVEL = LOW_LEVEL; levelHighEl.value = HIGH_LEVEL; levelHighNumEl.value = HIGH_LEVEL; }
+      normalizeBinary();
+      updateTimeline();
+    }
+    levelHighEl.addEventListener('input', () => syncHigh(true));
+    levelHighNumEl.addEventListener('change', () => syncHigh(false));
+    levelLowEl.addEventListener('input', () => syncLow(true));
+    levelLowNumEl.addEventListener('change', () => syncLow(false));
+
+    // Initialize UI state
+    pauseBtn.disabled = true;
+    stopBtn.disabled = true;
+
+    // Initialize timeline
+    updateTimeline();
+
+    offAllBtn.addEventListener('click', () => {
+      controls.forEach(c => { c.range.value = 0; c.num.value = 0; c.evenVal.textContent = '0%'; });
+      send({ type: 'control', cmd: 'off_all' });
+    });
+
+    // Helper: prefill host if served from ESP32 HTTP (not used here by default)
+    try {
+      const host = location.hostname;
+      if (host && host !== 'localhost') wsUrlEl.value = `ws://${host}:81`;
+    } catch {}
+
+    // After connect, enforce odd fixed channels once
+    connectBtn.addEventListener('click', () => {
+      // slight delay after open to allow ready state
+      setTimeout(() => {
+        pairs.forEach(([evenCh, oddCh]) => {
+          // initialize odd side based on current even value
+          const ctrl = controls.find(c => c.evenCh === evenCh);
+          const evenValNow = ctrl ? Number(ctrl.range.value)||0 : 0;
+          const oddP = (evenValNow > 0) ? FIXED_PERCENT : 0;
+          send({ type: 'control', cmd: 'set', ch: oddCh, percent: oddP });
+        });
+      }, 400);
+    });
+
+    // Keyboard deletion of selected segment
+    window.addEventListener('keydown', (e) => {
+      if (!selectedSegment) return;
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+      if (tag === 'input' || tag === 'textarea') return;
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        currentData.segments.splice(selectedSegment.segIndex, 1);
+        selectedSegment = null;
+        updateTimeline();
+      }
+    });
+  </script>
+</body>
+<!-- Usage:
+  1) 開く: このファイルをブラウザで開く
+  2) 入力: "ws://<ESP32_IP>:81" をURL欄に入力
+  3) Connect → 各スライダを操作（0%はOFF相当）
+  4) OFF ALLで全停止
+-->
+</html>
