@@ -64,11 +64,14 @@ const densityLevelToEHDParams = (densityLevel, calibration = null) => {
 
 // Convert segments to EHD steps with resistance accumulation
 const segmentsToEHDSteps = (segments, feedSpeedMmPerSec = 10, maxSteps = 50, calibration = null, tubeLengthCm = 30) => {
+  // Get ch1 from calibration or use default
+  const ch1Value = calibration?.ch1 ?? 70;
+
   if (!segments || segments.length === 0) {
-    // No segments: return single step covering entire tube with ch0=0, ch1=70, duration=1000
+    // No segments: return single step covering entire tube with ch0=0, ch1=calibration value, duration=1500
     return [{
       ch0: 0,
-      ch1: 70,
+      ch1: ch1Value,
       duration: 1500
     }];
   }
@@ -87,7 +90,7 @@ const segmentsToEHDSteps = (segments, feedSpeedMmPerSec = 10, maxSteps = 50, cal
       const gapDurationMs = Math.round((gapLengthCm * 10 / feedSpeedMmPerSec) * 1000);
       steps.push({
         ch0: 0,
-        ch1: 70,
+        ch1: ch1Value,
         duration: Math.max(1000, gapDurationMs) // minimum 1000ms for gaps
       });
     }
@@ -113,7 +116,7 @@ const segmentsToEHDSteps = (segments, feedSpeedMmPerSec = 10, maxSteps = 50, cal
     const gapDurationMs = Math.round((gapLengthCm * 10 / feedSpeedMmPerSec) * 1000);
     steps.push({
       ch0: 0,
-      ch1: 70,
+      ch1: ch1Value,
       duration: Math.max(1000, gapDurationMs) // minimum 1000ms for gaps
     });
   }
@@ -234,6 +237,46 @@ function grayscaleAt(imageData, x, y) {
   return gray;
 }
 
+// Sample average intensity (1 - grayscale) along a straight line between two points
+function averageIntensityAlongLine(imageData, p0, p1, samples = 100) {
+  if (!imageData || !p0 || !p1) return 0;
+  let acc = 0;
+  const n = Math.max(1, samples);
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    const x = lerp(p0.x, p1.x, t);
+    const y = lerp(p0.y, p1.y, t);
+    const intensity = 1 - grayscaleAt(imageData, x, y);
+    acc += clamp(intensity, 0, 1);
+  }
+  return acc / (n + 1);
+}
+
+// Build Direct Schedule Editor-like segments from consecutive control points
+// Each consecutive pair of points is treated as a physical segment with specified length
+// cmPerSegment can be a number (uniform) or array (per-segment lengths)
+function buildSegmentsFromPointsLinear(points, imageData, cmPerSegment = 10, samplesPerSegment = 120) {
+  const segments = [];
+  if (!Array.isArray(points) || points.length < 2) {
+    return { segments, tubeLengthCm: 0 };
+  }
+  let cursorCm = 0;
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[i];
+    const p1 = points[i + 1];
+    const avgIntensity = averageIntensityAlongLine(imageData, p0, p1, samplesPerSegment);
+    const level = Math.max(1, Math.min(10, Math.round(avgIntensity * 9) + 1));
+    const startCm = cursorCm;
+    // Support both uniform length (number) and per-segment lengths (array)
+    const segmentLength = Array.isArray(cmPerSegment) ? (cmPerSegment[i] || 10) : cmPerSegment;
+    const endCm = cursorCm + segmentLength;
+    // Store avgIntensity so we can detect "no content" segments later
+    segments.push({ startCm, endCm, densityLevel: level, avgIntensity });
+    cursorCm = endCm;
+  }
+  return { segments, tubeLengthCm: cursorCm };
+}
+
 function drawCircle(ctx, x, y, r, alpha = 1) {
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -255,14 +298,14 @@ function toCSV(rows, header) {
 function drawResizeHandles(ctx, obj) {
   const handleSize = 8;
   const handles = [
-    { id: 'nw', x: obj.x - handleSize/2, y: obj.y - handleSize/2 },
-    { id: 'ne', x: obj.x + obj.width - handleSize/2, y: obj.y - handleSize/2 },
-    { id: 'sw', x: obj.x - handleSize/2, y: obj.y + obj.height - handleSize/2 },
-    { id: 'se', x: obj.x + obj.width - handleSize/2, y: obj.y + obj.height - handleSize/2 },
-    { id: 'n', x: obj.x + obj.width/2 - handleSize/2, y: obj.y - handleSize/2 },
-    { id: 's', x: obj.x + obj.width/2 - handleSize/2, y: obj.y + obj.height - handleSize/2 },
-    { id: 'e', x: obj.x + obj.width - handleSize/2, y: obj.y + obj.height/2 - handleSize/2 },
-    { id: 'w', x: obj.x - handleSize/2, y: obj.y + obj.height/2 - handleSize/2 }
+    { id: 'nw', x: obj.x - handleSize / 2, y: obj.y - handleSize / 2 },
+    { id: 'ne', x: obj.x + obj.width - handleSize / 2, y: obj.y - handleSize / 2 },
+    { id: 'sw', x: obj.x - handleSize / 2, y: obj.y + obj.height - handleSize / 2 },
+    { id: 'se', x: obj.x + obj.width - handleSize / 2, y: obj.y + obj.height - handleSize / 2 },
+    { id: 'n', x: obj.x + obj.width / 2 - handleSize / 2, y: obj.y - handleSize / 2 },
+    { id: 's', x: obj.x + obj.width / 2 - handleSize / 2, y: obj.y + obj.height - handleSize / 2 },
+    { id: 'e', x: obj.x + obj.width - handleSize / 2, y: obj.y + obj.height / 2 - handleSize / 2 },
+    { id: 'w', x: obj.x - handleSize / 2, y: obj.y + obj.height / 2 - handleSize / 2 }
   ];
 
   handles.forEach(handle => {
@@ -310,8 +353,8 @@ function drawContentObject(ctx, obj, isSelected = false, editingTextId = null) {
         const textWidth = ctx.measureText(obj.text || '').width;
         ctx.fillStyle = obj.color || '#000000';
         const cursorX = obj.textAlign === 'left' ? obj.x + textWidth :
-                       obj.textAlign === 'right' ? obj.x + obj.width - textWidth :
-                       textX + textWidth / 2;
+          obj.textAlign === 'right' ? obj.x + obj.width - textWidth :
+            textX + textWidth / 2;
         ctx.fillRect(cursorX, textY - (obj.fontSize || 24) / 2, 1, obj.fontSize || 24);
       } else {
         ctx.fillText(obj.text || '', textX, textY);
@@ -319,8 +362,9 @@ function drawContentObject(ctx, obj, isSelected = false, editingTextId = null) {
       break;
 
     case 'rectangle':
-      // Use grayscale value for both fill and stroke
-      const rectGray = obj.grayscaleValue !== undefined ? obj.grayscaleValue : 0;
+      // Invert slider: higher value = darker (rightmost is darkest)
+      const rectLevel = obj.grayscaleValue !== undefined ? obj.grayscaleValue : 0;
+      const rectGray = 1 - rectLevel;
       const rectColor = `rgb(${Math.round(255 * rectGray)}, ${Math.round(255 * rectGray)}, ${Math.round(255 * rectGray)})`;
 
       ctx.fillStyle = rectColor;
@@ -332,8 +376,9 @@ function drawContentObject(ctx, obj, isSelected = false, editingTextId = null) {
       break;
 
     case 'circle':
-      // Use grayscale value for both fill and stroke
-      const circleGray = obj.grayscaleValue !== undefined ? obj.grayscaleValue : 0;
+      // Invert slider: higher value = darker (rightmost is darkest)
+      const circleLevel = obj.grayscaleValue !== undefined ? obj.grayscaleValue : 0;
+      const circleGray = 1 - circleLevel;
       const circleColor = `rgb(${Math.round(255 * circleGray)}, ${Math.round(255 * circleGray)}, ${Math.round(255 * circleGray)})`;
 
       ctx.fillStyle = circleColor;
@@ -414,6 +459,27 @@ function drawContentObject(ctx, obj, isSelected = false, editingTextId = null) {
       ctx.fill();
 
       ctx.setLineDash([]);
+      break;
+
+    case 'image':
+      if (obj.image) {
+        // Apply opacity, brightness, and contrast
+        ctx.globalAlpha = obj.opacity || 1.0;
+
+        // Apply brightness, contrast, and grayscale filters
+        const brightness = obj.brightness || 1.0;
+        const contrast = obj.contrast || 1.0;
+
+        // Create filter string for brightness, contrast, and grayscale
+        // Note: grayscale(100%) is applied in the offscreen canvas rendering
+        ctx.filter = `brightness(${brightness}) contrast(${contrast})`;
+
+        // Draw image
+        ctx.drawImage(obj.image, obj.x, obj.y, obj.width, obj.height);
+
+        // Reset filter
+        ctx.filter = 'none';
+      }
       break;
   }
 
@@ -521,7 +587,7 @@ function generateZigzagPattern(startPoint, endPoint, params) {
 }
 
 function generateParallelPattern(startPoint, endPoint, params) {
-  const { topFolds, tubeWidth } = params; // Use topFolds as the fold count
+  const { topFolds, orientation = 'vertical' } = params; // orientation: 'vertical' | 'horizontal'
   const points = [];
 
   const startX = startPoint.x;
@@ -531,18 +597,24 @@ function generateParallelPattern(startPoint, endPoint, params) {
   const width = endX - startX;
   const height = endY - startY;
 
-  // Calculate control points Z1-Z10 based on fold count
-  const foldCount = topFolds; // Use topFolds as the number of folds
-  const totalPoints = foldCount * 2; // Double the fold count for alternating points
+  // Calculate number of alternating points from fold count
+  const foldCount = topFolds;
+  const totalPoints = Math.max(1, foldCount * 2);
 
-  // Generate control points along X-axis
-  for (let i = 0; i <= totalPoints; i++) {
-    const x = startX + (width * i) / totalPoints;
-
-    // Alternate between startY and endY
-    const y = (i % 2 === 0) ? startY : endY;
-
-    points.push({ x, y });
+  if (orientation === 'horizontal') {
+    // Move along Y, alternate X between start and end
+    for (let i = 0; i <= totalPoints; i++) {
+      const y = startY + (height * i) / totalPoints;
+      const x = (i % 2 === 0) ? startX : endX;
+      points.push({ x, y });
+    }
+  } else {
+    // Default vertical: move along X, alternate Y between start and end
+    for (let i = 0; i <= totalPoints; i++) {
+      const x = startX + (width * i) / totalPoints;
+      const y = (i % 2 === 0) ? startY : endY;
+      points.push({ x, y });
+    }
   }
 
   return points;
@@ -555,6 +627,7 @@ function generateParallelWithMargins(startPoint, endPoint, params, mmPerPixel, p
   // Constrain start/end inside margins box
   const start = { x: Math.max(startPoint.x, marginPx), y: Math.max(startPoint.y, marginPx) };
   const end = { x: Math.min(endPoint.x, mmToPx(physicalUnits.canvasWidthMm, mmPerPixel) - marginPx), y: Math.min(endPoint.y, mmToPx(physicalUnits.canvasHeightMm, mmPerPixel) - marginPx) };
+  // orientationはparamsに含まれている前提。ここでは単純に渡す。
   return generateParallelPattern(start, end, params);
 }
 
@@ -596,7 +669,7 @@ function generateWavePattern(startPoint, endPoint, params) {
 
 function generatePatternPoints(patternType, startPoint, endPoint, params) {
   // Only parallel is supported now; ignore others
-      return generateParallelPattern(startPoint, endPoint, params);
+  return generateParallelPattern(startPoint, endPoint, params);
 }
 
 // ---------- Main Component ----------
@@ -613,6 +686,8 @@ export default function TubeDropDisplayMVP() {
   const offscreenRef = useRef(null); // offscreen for image/text
   const tubeVisualizationRef = useRef(null); // for tube visualization
   const manualEditorRef = useRef(null); // for direct schedule editor
+  const displayEditorRef = useRef(null); // for display view segment editor
+  const clearLoopRef = useRef(null); // for clear loop interval
 
   const [canvasW, setCanvasW] = useState(900);
   const [canvasH, setCanvasH] = useState(600);
@@ -647,7 +722,6 @@ export default function TubeDropDisplayMVP() {
   const [resizeStart, setResizeStart] = useState({ x: 0, y: 0, width: 0, height: 0 });
   const [editingTextId, setEditingTextId] = useState(null); // ID of text object being edited inline
   const [lineDrawing, setLineDrawing] = useState(null); // { startX, startY, endX, endY } or null for line drawing
-  const [mousePos, setMousePos] = useState({ x: 0, y: 0 }); // Current mouse position for line preview
 
   // Pattern system
   const [patternMode, setPatternMode] = useState(false); // Enable pattern mode
@@ -657,7 +731,8 @@ export default function TubeDropDisplayMVP() {
   const [patternParams, setPatternParams] = useState({
     topFolds: 5, // Number of folds (used by parallel)
     tubeWidth: 4,
-    spacing: 8
+    spacing: 8,
+    orientation: 'vertical'
   });
 
   // Physical pattern parameters (in mm)
@@ -667,59 +742,7 @@ export default function TubeDropDisplayMVP() {
     frequencyPerMm: 0.1,   // Wave frequency per mm
   });
 
-  // Generate 30 vertical tubes (15cm each) laid out horizontally, and map to one-tube schedule
-  const generateThirtyVerticalTubes = () => {
-    // Geometry params
-    const tubeCount = 30;
-    const tubeLengthCm = 15; // 150mm
-    const gapCm = 10; // 100mm logical gap between tubes in schedule
-
-    // Compute total length (cm) for Direct Schedule Editor
-    const totalLengthCm = tubeCount * tubeLengthCm + (tubeCount - 1) * gapCm;
-
-    // Build manual segments: each tube as one segment (default density level = 5)
-    const newSegments = [];
-    let cursor = 0; // in cm
-    for (let i = 0; i < tubeCount; i++) {
-      const startCm = cursor;
-      const endCm = cursor + tubeLengthCm;
-      newSegments.push({ startCm, endCm, densityLevel: 5 });
-      cursor = endCm;
-      if (i < tubeCount - 1) {
-        // Insert gap logically by advancing cursor (no segment for gap)
-        cursor += gapCm;
-      }
-    }
-
-    // Apply to manual editor state
-    setUseManualSchedule(true);
-    setManualTubeLengthCm(totalLengthCm);
-    setManualSegments(newSegments);
-    setManualSelectedIdx(-1);
-
-    // Also create path points for visual reference in Path canvas
-    // Render as a centered square region on canvas: both width and height are equal
-    const squareSizePx = Math.min(canvasW, canvasH) * 0.8;
-    const leftPx = (canvasW - squareSizePx) / 2;
-    const rightPx = leftPx + squareSizePx;
-    const topPx = (canvasH - squareSizePx) / 2;
-    const bottomPx = topPx + squareSizePx;
-
-    const horizontalStep = tubeCount > 1 ? (rightPx - leftPx) / (tubeCount - 1) : 0;
-
-    const newPoints = [];
-    for (let i = 0; i < tubeCount; i++) {
-      const x = leftPx + i * horizontalStep;
-      const top = { x, y: topPx };
-      const bottom = { x, y: bottomPx };
-      // Alternate direction per tube to visualize zigzag flatten order
-      if (i % 2 === 0) newPoints.push(top, bottom);
-      else newPoints.push(bottom, top);
-    }
-    setPoints(newPoints);
-    setViewMode('path');
-    setPatternMode(true);
-  };
+  // (Removed) 30本自動生成機能
 
   // Physical unit settings (Illustrator-like) - moved up to avoid initialization order issues
   const [physicalUnits, setPhysicalUnits] = useState({
@@ -752,6 +775,18 @@ export default function TubeDropDisplayMVP() {
   const fileInputRef = useRef(null);
   const [importedSteps, setImportedSteps] = useState(null); // Array<{ ch0, ch1, duration }>
   const [importedMeta, setImportedMeta] = useState(null); // { name, totalSteps, note? }
+
+  // Image upload state
+  const imageInputRef = useRef(null);
+
+  // Canvas-based tube length (integer cm) for conversion when sending Canvas pattern
+  const [canvasTubeLengthCm, setCanvasTubeLengthCm] = useState(30);
+
+  // Path Editor: segment length control
+  const [pathSegmentLengths, setPathSegmentLengths] = useState([]); // Array<number> - cm per segment (always 1cm increments)
+  const [showPathGrid, setShowPathGrid] = useState(false);
+  const [editingSegmentLengths, setEditingSegmentLengths] = useState({}); // Temporary string values for editing { index: "value" }
+  const [editingTotalLength, setEditingTotalLength] = useState(null); // Temporary string value for editing total length
 
   // Toast (popup) state
   const [toast, setToast] = useState({ visible: false, message: "", type: "info" });
@@ -816,7 +851,7 @@ export default function TubeDropDisplayMVP() {
   };
 
   const disconnectWs = () => {
-    try { ws?.close(); } catch (_) {}
+    try { ws?.close(); } catch (_) { }
     setWs(null);
     setWsStatus("disconnected");
     triggerToast("Disconnected", "warning");
@@ -834,8 +869,58 @@ export default function TubeDropDisplayMVP() {
   };
 
   const sendStart = () => sendWs({ type: "control", cmd: "start" });
-  const sendStop = () => sendWs({ type: "control", cmd: "stop" });
-  const sendClear = () => sendWs({ type: "buffer", cmd: "clear" });
+
+  const sendStop = () => {
+    // Stop clear loop if running
+    if (clearLoopRef.current) {
+      clearInterval(clearLoopRef.current);
+      clearLoopRef.current = null;
+      appendLog("Clear loop stopped");
+    }
+    return sendWs({ type: "control", cmd: "stop" });
+  };
+
+  // Clear pattern: sends a single step with ch0=0 (no droplets) and loops until stop
+  // Uses current calibration ch1 value for consistency
+  const sendClear = () => {
+    const clearSteps = [{
+      ch0: 0,
+      ch1: calibrationParams.ch1 ?? 90,
+      duration: 1500
+    }];
+
+    // Stop any existing clear loop first
+    if (clearLoopRef.current) {
+      clearInterval(clearLoopRef.current);
+      clearLoopRef.current = null;
+    }
+
+    // Function to send and start clear pattern
+    const executeClearCycle = () => {
+      appendLog(`Sending clear pattern: ch0=0, ch1=${clearSteps[0].ch1}, duration=1500ms`);
+      if (!sendWs({ type: "pattern", steps: clearSteps })) {
+        return false;
+      }
+      // Small delay then start
+      setTimeout(() => {
+        sendWs({ type: "control", cmd: "start" });
+      }, 50);
+      return true;
+    };
+
+    // Execute first cycle immediately
+    if (!executeClearCycle()) {
+      return false;
+    }
+
+    // Set up loop to repeat every 1600ms (pattern duration + buffer)
+    appendLog("Clear loop started - press Stop to end");
+    clearLoopRef.current = setInterval(() => {
+      executeClearCycle();
+    }, 1600);
+
+    return true;
+  };
 
   const sendPatternAndStart = async () => {
     appendLog("Starting pattern execution sequence...");
@@ -854,23 +939,123 @@ export default function TubeDropDisplayMVP() {
     }
   };
   const sendPattern = () => {
-    if (!useManualSchedule || manualSegments.length === 0) {
-      // Fallback to demo pattern if no manual segments
-      const demo = [
-        { ch0: 80, ch1: 70, duration: 1500 },
-        { ch0: 73, ch1: 70, duration: 2000 },
-      ];
-      return sendWs({ type: "pattern", steps: demo });
+    // If Display View mode and has display segments, use them
+    if (viewMode === 'display' && displaySegments.length > 0) {
+      return sendDisplayPattern();
     }
 
-    // Convert manual segments to EHD steps
-    const steps = segmentsToEHDSteps(manualSegments, calibrationParams.feedSpeed, 50, calibrationParams, manualTubeLengthCm);
-    if (steps.length === 0) {
-      appendLog("No valid segments to send");
+    // If manual exists, prefer manual; else send Canvas-derived pattern
+    if (useManualSchedule && manualSegments.length > 0) {
+      const steps = segmentsToEHDSteps(manualSegments, calibrationParams.feedSpeed, 50, calibrationParams, manualTubeLengthCm);
+      if (steps.length === 0) {
+        appendLog("No valid segments to send");
+        return false;
+      }
+      appendLog(`Sending ${steps.length} steps from ${manualSegments.length} segments`);
+      return sendWs({ type: "pattern", steps });
+    }
+
+    // Canvas-derived path/content required
+    if (!imgData) {
+      triggerToast("Please add content (image or text)", "warning");
+      appendLog("No content for Canvas schedule");
+      return false;
+    }
+    if (!points || points.length < 2) {
+      triggerToast("Please create a path", "warning");
+      appendLog("No path for Canvas schedule");
       return false;
     }
 
-    appendLog(`Sending ${steps.length} steps from ${manualSegments.length} segments`);
+    // Build segments from consecutive control points
+    // Use pathSegmentLengths if available, otherwise default to 10cm per segment
+    const segmentLengths = pathSegmentLengths.length === points.length - 1 ? pathSegmentLengths : 10;
+    const { segments: canvasSegments, tubeLengthCm } = buildSegmentsFromPointsLinear(points, imgData, segmentLengths, 160);
+    if (!canvasSegments || canvasSegments.length === 0) {
+      appendLog("Canvas-derived segments are empty");
+      triggerToast("No segments from path", "error");
+      return false;
+    }
+
+    const steps = segmentsToEHDSteps(canvasSegments, calibrationParams.feedSpeed, 50, calibrationParams, tubeLengthCm);
+    if (steps.length === 0) {
+      appendLog("Canvas-derived steps are empty");
+      return false;
+    }
+    appendLog(`Sending ${steps.length} steps from Canvas-derived ${canvasSegments.length} segments (tube ${tubeLengthCm}cm)`);
+    return sendWs({ type: "pattern", steps });
+  };
+
+  // Convert display segments directly to EHD steps (ch0, ch1 already set)
+  const displaySegmentsToEHDSteps = (segments, maxSteps = 50) => {
+    // Get ch1 from calibration
+    const ch1Value = calibrationParams.ch1 ?? 70;
+
+    if (!segments || segments.length === 0) {
+      return [{
+        ch0: 0,
+        ch1: ch1Value,
+        duration: 1500
+      }];
+    }
+
+    // Sort segments by start position
+    const sortedSegments = [...segments].sort((a, b) => a.startCm - b.startCm);
+    const steps = [];
+    let currentPos = 0;
+
+    for (let i = 0; i < sortedSegments.length && steps.length < maxSteps; i++) {
+      const seg = sortedSegments[i];
+
+      // Add gap step if there's a gap before this segment
+      if (seg.startCm > currentPos) {
+        const gapLengthCm = seg.startCm - currentPos;
+        const gapDurationMs = Math.round((gapLengthCm * 10 / calibrationParams.feedSpeed) * 1000);
+        steps.push({
+          ch0: 0,
+          ch1: ch1Value,
+          duration: Math.max(1000, gapDurationMs)
+        });
+      }
+
+      // Add segment step with direct ch0, ch1 values
+      steps.push({
+        ch0: clamp(Math.round(seg.ch0), 0, 100),
+        ch1: clamp(Math.round(seg.ch1), 0, 100),
+        duration: Math.max(1000, Math.round(seg.duration))
+      });
+
+      currentPos = seg.endCm;
+    }
+
+    // Add final gap if there's space after the last segment
+    if (currentPos < displayTubeLengthCm) {
+      const gapLengthCm = displayTubeLengthCm - currentPos;
+      const gapDurationMs = Math.round((gapLengthCm * 10 / calibrationParams.feedSpeed) * 1000);
+      steps.push({
+        ch0: 0,
+        ch1: ch1Value,
+        duration: Math.max(1000, gapDurationMs)
+      });
+    }
+
+    return steps;
+  };
+
+  // Send Display View pattern to device
+  const sendDisplayPattern = () => {
+    if (displaySegments.length === 0) {
+      appendLog("Cannot send: no display segments");
+      triggerToast("No segments to send", "error");
+      return false;
+    }
+
+    const steps = displaySegmentsToEHDSteps(displaySegments, 50);
+    if (steps.length === 0) {
+      appendLog("Display-derived steps are empty");
+      return false;
+    }
+    appendLog(`Sending ${steps.length} steps from Display View ${displaySegments.length} segments (tube ${displayTubeLengthCm}cm)`);
     return sendWs({ type: "pattern", steps });
   };
 
@@ -878,7 +1063,7 @@ export default function TubeDropDisplayMVP() {
   const sendImportedPattern = () => {
     if (!importedSteps || importedSteps.length === 0) {
       appendLog("No imported steps to send");
-      triggerToast("インポートされたパターンがありません", "warning");
+      triggerToast("No imported pattern", "warning");
       return false;
     }
     appendLog(`Sending imported ${importedSteps.length} steps`);
@@ -895,6 +1080,9 @@ export default function TubeDropDisplayMVP() {
   const [manualDraggingHandle, setManualDraggingHandle] = useState(null); // 'start' | 'end' | null
   const [snapToGrid, setSnapToGrid] = useState(true); // 1cm刻みスナップ
   const [isEditingNumeric, setIsEditingNumeric] = useState(false); // 数値入力中フラグ
+  const [editingManualTubeLength, setEditingManualTubeLength] = useState(null); // Temporary string value for editing
+  const [editingSegmentValues, setEditingSegmentValues] = useState({}); // Temporary values for editing segments { idx: { startCm?: string, endCm?: string } }
+  const [editingCalibrationParams, setEditingCalibrationParams] = useState({}); // Temporary values for editing calibration params
 
   // Calibration states
   const [showCalibration, setShowCalibration] = useState(false);
@@ -909,6 +1097,15 @@ export default function TubeDropDisplayMVP() {
     feedSpeed: feedSpeed
   });
 
+  // Display View: segment editing with direct ch0/ch1 control
+  const [displaySegments, setDisplaySegments] = useState([]); // Array<{ startCm, endCm, ch0, ch1, duration }>
+  const [displaySelectedIdx, setDisplaySelectedIdx] = useState(-1);
+  const [displayTubeLengthCm, setDisplayTubeLengthCm] = useState(30);
+  const [displayEditorZoom, setDisplayEditorZoom] = useState(1);
+  const [displayDraggingIdx, setDisplayDraggingIdx] = useState(-1);
+  const [displayDraggingHandle, setDisplayDraggingHandle] = useState(null); // 'start' | 'end' | null
+  const [editingDisplaySegmentValues, setEditingDisplaySegmentValues] = useState({}); // Temporary values for editing
+
   // Update canvas size when physical units change
   useEffect(() => {
     const newCanvasW = Math.round(mmToPx(physicalUnits.canvasWidthMm, mmPerPixel));
@@ -916,6 +1113,78 @@ export default function TubeDropDisplayMVP() {
     setCanvasW(newCanvasW);
     setCanvasH(newCanvasH);
   }, [physicalUnits.canvasWidthMm, physicalUnits.canvasHeightMm, mmPerPixel]);
+
+  // Auto-calculate segment lengths when points change
+  useEffect(() => {
+    if (points.length < 2) {
+      setPathSegmentLengths([]);
+      return;
+    }
+
+    const numSegments = points.length - 1;
+    // If pathSegmentLengths is empty or length doesn't match, initialize with equal distribution
+    if (pathSegmentLengths.length !== numSegments) {
+      let lengthPerSegment = canvasTubeLengthCm / numSegments;
+      // Always round to 1cm increments
+      lengthPerSegment = Math.round(lengthPerSegment);
+      // Ensure minimum 1cm per segment
+      lengthPerSegment = Math.max(1, lengthPerSegment);
+      setPathSegmentLengths(Array(numSegments).fill(lengthPerSegment));
+    }
+  }, [points.length, canvasTubeLengthCm]);
+
+  // Auto-generate display segments from Content Editor pattern
+  useEffect(() => {
+    if (viewMode !== 'display' || !imgData || points.length < 2) {
+      // Clear display segments if not in display mode or no content/path
+      if (displaySegments.length > 0) {
+        setDisplaySegments([]);
+        setDisplaySelectedIdx(-1);
+      }
+      return;
+    }
+
+    // Build segments from path
+    const segmentLengths = pathSegmentLengths.length === points.length - 1 ? pathSegmentLengths : 10;
+    const { segments: canvasSegments, tubeLengthCm } = buildSegmentsFromPointsLinear(points, imgData, segmentLengths, 160);
+
+    if (!canvasSegments || canvasSegments.length === 0) {
+      setDisplaySegments([]);
+      setDisplaySelectedIdx(-1);
+      return;
+    }
+
+    // Convert segments to display segments with ch0, ch1 directly
+    // Threshold for "no content" detection: if avgIntensity < 0.1, treat as no content
+    const noContentThreshold = 0.1;
+
+    const newDisplaySegments = canvasSegments.map(seg => {
+      const ehdParams = densityLevelToEHDParams(seg.densityLevel, calibrationParams);
+      const segmentLengthMm = (seg.endCm - seg.startCm) * 10; // cm to mm
+      const durationMs = Math.round((segmentLengthMm / calibrationParams.feedSpeed) * 1000);
+
+      // If avgIntensity is below threshold, this segment has no content overlap
+      // Set ch0 = 0, only output ch1
+      const hasContent = (seg.avgIntensity !== undefined) ? seg.avgIntensity >= noContentThreshold : true;
+
+      return {
+        startCm: seg.startCm,
+        endCm: seg.endCm,
+        ch0: hasContent ? clamp(ehdParams.ch0, 0, 100) : 0,
+        ch1: clamp(ehdParams.ch1, 0, 100),
+        duration: Math.max(1000, durationMs),
+        hasContent // Store for visual feedback
+      };
+    });
+
+    setDisplaySegments(newDisplaySegments);
+    setDisplayTubeLengthCm(tubeLengthCm);
+
+    // Clear selection if selected segment no longer exists
+    if (displaySelectedIdx >= newDisplaySegments.length) {
+      setDisplaySelectedIdx(-1);
+    }
+  }, [viewMode, points, imgData, pathSegmentLengths, canvasTubeLengthCm, calibrationParams]);
 
   // Derived
   const minSpacingPx = minSpacingMm / mmPerPixel;
@@ -941,9 +1210,18 @@ export default function TubeDropDisplayMVP() {
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    // Draw content objects (PowerPoint-like system)
+    // Draw content objects (PowerPoint-like system) with grayscale conversion
     contentObjects.forEach(obj => {
-      drawContentObject(ctx, obj, false, null);
+      if (obj.type === 'image') {
+        // For images, apply grayscale filter during drawing
+        ctx.save();
+        ctx.filter = 'grayscale(100%)';
+        drawContentObject(ctx, obj, false, null);
+        ctx.restore();
+      } else {
+        // For other objects, draw normally (will be converted to grayscale later)
+        drawContentObject(ctx, obj, false, null);
+      }
     });
 
     // Legacy support for text/image (if no objects exist)
@@ -1050,10 +1328,10 @@ export default function TubeDropDisplayMVP() {
     ctx.globalAlpha = 0.3;
     for (let cm = 0; cm <= manualTubeLengthCm; cm++) {
       const x = Math.round(cm * pxPerCm);
-    ctx.beginPath();
+      ctx.beginPath();
       ctx.moveTo(x, 0);
       ctx.lineTo(x, axisHeight);
-    ctx.stroke();
+      ctx.stroke();
     }
 
     // チューブ本体（太い線）
@@ -1121,7 +1399,7 @@ export default function TubeDropDisplayMVP() {
       ctx.font = 'bold 9px monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`L${seg.densityLevel}`, startX + width/2, tubeY);
+      ctx.fillText(`L${seg.densityLevel}`, startX + width / 2, tubeY);
 
       // 選択時はハンドルを表示
       if (isSel) {
@@ -1141,6 +1419,126 @@ export default function TubeDropDisplayMVP() {
       }
     });
   }, [manualSegments, manualSelectedIdx, manualTubeLengthCm, manualEditorZoom]);
+
+  // ----------------- Display View segment editor drawing -----------------
+  useEffect(() => {
+    const canvas = displayEditorRef.current;
+    if (!canvas || viewMode !== 'display') return;
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+
+    const pxPerCm = 40 * displayEditorZoom; // 1cm = 40px (ズーム適用)
+    const axisWidth = Math.max(800, Math.ceil(displayTubeLengthCm * pxPerCm));
+    const axisHeight = 120;
+
+    canvas.width = Math.floor(axisWidth * dpr);
+    canvas.height = Math.floor(axisHeight * dpr);
+    canvas.style.width = axisWidth + 'px';
+    canvas.style.height = axisHeight + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // 背景
+    ctx.fillStyle = '#0a0a0a';
+    ctx.fillRect(0, 0, axisWidth, axisHeight);
+
+    // 1cmグリッド線
+    ctx.strokeStyle = '#333333';
+    ctx.lineWidth = 1;
+    ctx.globalAlpha = 0.3;
+    for (let cm = 0; cm <= displayTubeLengthCm; cm++) {
+      const x = Math.round(cm * pxPerCm);
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, axisHeight);
+      ctx.stroke();
+    }
+
+    // チューブ本体（太い線）
+    const tubeY = axisHeight / 2;
+    const tubeRadius = 8;
+    ctx.strokeStyle = '#ffffff';
+    ctx.globalAlpha = 0.8;
+    ctx.lineWidth = tubeRadius * 2;
+    ctx.beginPath();
+    ctx.moveTo(0, tubeY);
+    ctx.lineTo(axisWidth, tubeY);
+    ctx.stroke();
+
+    // チューブの内側（薄い線）
+    ctx.strokeStyle = '#000000';
+    ctx.globalAlpha = 0.6;
+    ctx.lineWidth = tubeRadius * 2 - 4;
+    ctx.beginPath();
+    ctx.moveTo(0, tubeY);
+    ctx.lineTo(axisWidth, tubeY);
+    ctx.stroke();
+
+    // 1cm刻みの目盛りとラベル
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '10px monospace';
+    for (let cm = 0; cm <= displayTubeLengthCm; cm++) {
+      const x = Math.round(cm * pxPerCm);
+      ctx.globalAlpha = 0.6;
+      ctx.beginPath();
+      ctx.moveTo(x, tubeY - 20);
+      ctx.lineTo(x, tubeY + 20);
+      ctx.stroke();
+      ctx.globalAlpha = 0.9;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`${cm}cm`, x, tubeY + 25);
+    }
+
+    // 区間の描画（チューブ上に重ねる）
+    displaySegments.forEach((seg, i) => {
+      const startX = clamp(seg.startCm, 0, displayTubeLengthCm) * pxPerCm;
+      const endX = clamp(seg.endCm, seg.startCm, displayTubeLengthCm) * pxPerCm;
+      const width = endX - startX;
+
+      const isSel = i === displaySelectedIdx;
+
+      // ch0の値に応じた色（0=薄い青、100=濃い青）
+      const ch0Ratio = seg.ch0 / 100; // 0-1に正規化
+      const r = Math.round(lerp(100, 20, ch0Ratio));
+      const g = Math.round(lerp(150, 50, ch0Ratio));
+      const b = Math.round(lerp(255, 100, ch0Ratio));
+
+      // 区間バー（チューブ上に重ねる）
+      const barHeight = tubeRadius * 2;
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${isSel ? 0.9 : 0.7})`;
+      ctx.fillRect(startX, tubeY - tubeRadius, width, barHeight);
+
+      // 境界線
+      ctx.strokeStyle = isSel ? '#ffffff' : 'rgba(255,255,255,0.6)';
+      ctx.lineWidth = isSel ? 3 : 2;
+      ctx.strokeRect(startX, tubeY - tubeRadius, width, barHeight);
+
+      // ch0/ch1表示
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 8px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`C0:${seg.ch0}`, startX + width / 2, tubeY - 4);
+      ctx.fillText(`C1:${seg.ch1}`, startX + width / 2, tubeY + 4);
+
+      // 選択時はハンドルを表示
+      if (isSel) {
+        // 開始ハンドル
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(startX - 3, tubeY - tubeRadius - 5, 6, 10);
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(startX - 3, tubeY - tubeRadius - 5, 6, 10);
+
+        // 終了ハンドル
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(endX - 3, tubeY - tubeRadius - 5, 6, 10);
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(endX - 3, tubeY - tubeRadius - 5, 6, 10);
+      }
+    });
+  }, [displaySegments, displaySelectedIdx, displayTubeLengthCm, displayEditorZoom, viewMode]);
 
   // Manual editor pointer handlers
   const hitTestManualSegment = (mx, my) => {
@@ -1164,20 +1562,20 @@ export default function TubeDropDisplayMVP() {
       // ハンドルのヒットテスト（選択されている区間のみ）
       if (i === manualSelectedIdx) {
         // 開始ハンドル
-        if (x >= startX - handleSize/2 - tolerance && x <= startX + handleSize/2 + tolerance &&
-            y >= tubeY - tubeRadius - 5 - tolerance && y <= tubeY - tubeRadius - 5 + 10 + tolerance) {
+        if (x >= startX - handleSize / 2 - tolerance && x <= startX + handleSize / 2 + tolerance &&
+          y >= tubeY - tubeRadius - 5 - tolerance && y <= tubeY - tubeRadius - 5 + 10 + tolerance) {
           return { segmentIdx: i, handle: 'start' };
         }
         // 終了ハンドル
-        if (x >= endX - handleSize/2 - tolerance && x <= endX + handleSize/2 + tolerance &&
-            y >= tubeY - tubeRadius - 5 - tolerance && y <= tubeY - tubeRadius - 5 + 10 + tolerance) {
+        if (x >= endX - handleSize / 2 - tolerance && x <= endX + handleSize / 2 + tolerance &&
+          y >= tubeY - tubeRadius - 5 - tolerance && y <= tubeY - tubeRadius - 5 + 10 + tolerance) {
           return { segmentIdx: i, handle: 'end' };
         }
       }
 
       // 区間内のクリックを検出
       if (x >= startX - tolerance && x <= endX + tolerance &&
-          y >= tubeY - tubeRadius - tolerance && y <= tubeY + tubeRadius + tolerance) {
+        y >= tubeY - tubeRadius - tolerance && y <= tubeY + tubeRadius + tolerance) {
         return { segmentIdx: i, handle: null };
       }
     }
@@ -1324,6 +1722,179 @@ export default function TubeDropDisplayMVP() {
       setManualSelectedIdx(-1);
       setManualDraggingIdx(-1);
       setManualDraggingHandle(null);
+    }
+  };
+
+  // Display editor pointer handlers
+  const hitTestDisplaySegment = (mx, my) => {
+    const canvas = displayEditorRef.current;
+    if (!canvas) return { segmentIdx: -1, handle: null };
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const pxPerCm = 40 * displayEditorZoom;
+    const x = (mx - rect.left) * ((canvas.width / dpr) / rect.width);
+    const y = (my - rect.top) * ((canvas.height / dpr) / rect.height);
+    const tubeY = 120 / 2;
+    const tubeRadius = 8;
+    const handleSize = 6;
+    const tolerance = 10;
+
+    for (let i = displaySegments.length - 1; i >= 0; i--) {
+      const seg = displaySegments[i];
+      const startX = clamp(seg.startCm, 0, displayTubeLengthCm) * pxPerCm;
+      const endX = clamp(seg.endCm, seg.startCm, displayTubeLengthCm) * pxPerCm;
+
+      // ハンドルのヒットテスト（選択されている区間のみ）
+      if (i === displaySelectedIdx) {
+        // 開始ハンドル
+        if (x >= startX - handleSize / 2 - tolerance && x <= startX + handleSize / 2 + tolerance &&
+          y >= tubeY - tubeRadius - 5 - tolerance && y <= tubeY - tubeRadius - 5 + 10 + tolerance) {
+          return { segmentIdx: i, handle: 'start' };
+        }
+        // 終了ハンドル
+        if (x >= endX - handleSize / 2 - tolerance && x <= endX + handleSize / 2 + tolerance &&
+          y >= tubeY - tubeRadius - 5 - tolerance && y <= tubeY - tubeRadius - 5 + 10 + tolerance) {
+          return { segmentIdx: i, handle: 'end' };
+        }
+      }
+
+      // 区間内のクリックを検出
+      if (x >= startX - tolerance && x <= endX + tolerance &&
+        y >= tubeY - tubeRadius - tolerance && y <= tubeY + tubeRadius + tolerance) {
+        return { segmentIdx: i, handle: null };
+      }
+    }
+    return { segmentIdx: -1, handle: null };
+  };
+
+  const onDisplayPointerDown = (e) => {
+    const hit = hitTestDisplaySegment(e.clientX, e.clientY);
+
+    if (hit.segmentIdx >= 0) {
+      setDisplaySelectedIdx(hit.segmentIdx);
+
+      if (hit.handle) {
+        setDisplayDraggingIdx(hit.segmentIdx);
+        setDisplayDraggingHandle(hit.handle);
+      } else {
+        setDisplayDraggingIdx(hit.segmentIdx);
+        setDisplayDraggingHandle(null);
+      }
+      return;
+    }
+
+    // クリックがセグメント外なら選択解除
+    setDisplaySelectedIdx(-1);
+  };
+
+  const onDisplayPointerMove = (e) => {
+    if (displayDraggingIdx < 0) return;
+    const canvas = displayEditorRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const pxPerCm = 40 * displayEditorZoom;
+    const x = (e.clientX - rect.left) * ((canvas.width / dpr) / rect.width);
+    let newPosition = clamp(x / pxPerCm, 0, displayTubeLengthCm);
+
+    // 1cm刻みにスナップ
+    newPosition = Math.round(newPosition);
+
+    const currentSegment = displaySegments[displayDraggingIdx];
+    const minGap = 1;
+
+    setDisplaySegments((arr) => arr.map((seg, i) => {
+      if (i !== displayDraggingIdx) return seg;
+
+      if (displayDraggingHandle === 'start') {
+        const newStartCm = Math.min(newPosition, seg.endCm - minGap);
+        return { ...seg, startCm: newStartCm };
+      } else if (displayDraggingHandle === 'end') {
+        const maxEnd = displayTubeLengthCm;
+        const newEndCm = Math.min(
+          Math.max(newPosition, seg.startCm + minGap),
+          maxEnd
+        );
+        return { ...seg, endCm: newEndCm };
+      } else {
+        // 区間全体をドラッグ
+        const lengthCm = seg.endCm - seg.startCm;
+        const newStartCm = Math.min(newPosition, displayTubeLengthCm - lengthCm);
+        const newEndCm = newStartCm + lengthCm;
+        return { ...seg, startCm: newStartCm, endCm: newEndCm };
+      }
+    }));
+  };
+
+  // Global pointer event handlers for Display View dragging
+  useEffect(() => {
+    if (displayDraggingIdx < 0) return;
+
+    const handlePointerMove = (e) => {
+      if (displayDraggingIdx < 0) return;
+      const canvas = displayEditorRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const pxPerCm = 40 * displayEditorZoom;
+      const x = (e.clientX - rect.left) * ((canvas.width / dpr) / rect.width);
+      let newPosition = clamp(x / pxPerCm, 0, displayTubeLengthCm);
+
+      // 1cm刻みにスナップ
+      newPosition = Math.round(newPosition);
+
+      const minGap = 1;
+
+      setDisplaySegments((arr) => arr.map((seg, i) => {
+        if (i !== displayDraggingIdx) return seg;
+
+        if (displayDraggingHandle === 'start') {
+          const newStartCm = Math.min(newPosition, seg.endCm - minGap);
+          return { ...seg, startCm: newStartCm };
+        } else if (displayDraggingHandle === 'end') {
+          const maxEnd = displayTubeLengthCm;
+          const newEndCm = Math.min(
+            Math.max(newPosition, seg.startCm + minGap),
+            maxEnd
+          );
+          return { ...seg, endCm: newEndCm };
+        } else {
+          // 区間全体をドラッグ
+          const lengthCm = seg.endCm - seg.startCm;
+          const newStartCm = Math.min(newPosition, displayTubeLengthCm - lengthCm);
+          const newEndCm = newStartCm + lengthCm;
+          return { ...seg, startCm: newStartCm, endCm: newEndCm };
+        }
+      }));
+    };
+
+    const handlePointerUp = () => {
+      setDisplayDraggingIdx(-1);
+      setDisplayDraggingHandle(null);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+    };
+  }, [displayDraggingIdx, displayDraggingHandle, displayTubeLengthCm, displayEditorZoom]);
+
+  const onDisplayPointerUp = () => {
+    setDisplayDraggingIdx(-1);
+    setDisplayDraggingHandle(null);
+  };
+
+  const onDisplayContextMenu = (e) => {
+    e.preventDefault();
+    const hit = hitTestDisplaySegment(e.clientX, e.clientY);
+    if (hit.segmentIdx >= 0) {
+      setDisplaySegments((arr) => arr.filter((_, i) => i !== hit.segmentIdx));
+      setDisplaySelectedIdx(-1);
+      setDisplayDraggingIdx(-1);
+      setDisplayDraggingHandle(null);
     }
   };
 
@@ -1550,43 +2121,47 @@ export default function TubeDropDisplayMVP() {
               // Calculate intensity (grayscale value)
               const intensity = (r + g + b) / 3;
 
-               // Only draw droplet if there's content (not white background)
-               if (intensity < 240) { // Threshold to detect content vs background
-                 // Calculate droplet density based on intensity (darker = more droplets)
-                 const density = (255 - intensity) / 255; // 0 (white) to 1 (black)
+              // Only draw droplet if there's content (not white background)
+              if (intensity < 240) { // Threshold to detect content vs background
+                // Calculate droplet density based on intensity (darker = more droplets)
+                const density = (255 - intensity) / 255; // 0 (white) to 1 (black)
 
-                 // Skip some droplets based on density to create sparse/dense effect
-                 const shouldDraw = Math.random() < density;
+                // Make sparse regions deterministic and regular:
+                // Map density (0..1) to one of 10 levels, then to a stride (draw every Nth point)
+                const level = Math.max(1, Math.min(10, Math.round(density * 9) + 1));
+                const strideTable = [12, 10, 9, 8, 7, 6, 5, 4, 3, 2];
+                const stride = strideTable[level - 1];
+                const shouldDraw = (i % stride) === 0;
 
-                 if (shouldDraw) {
-                   const dropletSize = 4; // Fixed size for consistent appearance
-                   const alpha = 0.8; // Fixed alpha for consistent appearance
+                if (shouldDraw) {
+                  const dropletSize = 4; // Fixed size for consistent appearance
+                  const alpha = 0.8; // Fixed alpha for consistent appearance
 
-                   ctx.save();
+                  ctx.save();
 
-                   // Draw droplet with vibrant blue color
-                   ctx.fillStyle = `rgba(0, 191, 255, ${alpha})`; // bright cyan blue
-                   ctx.beginPath();
-                   ctx.arc(point.x, point.y, dropletSize, 0, Math.PI * 2);
-                   ctx.fill();
+                  // Draw droplet with vibrant blue color
+                  ctx.fillStyle = `rgba(0, 191, 255, ${alpha})`; // bright cyan blue
+                  ctx.beginPath();
+                  ctx.arc(point.x, point.y, dropletSize, 0, Math.PI * 2);
+                  ctx.fill();
 
-                   // Add inner highlight
-                   ctx.fillStyle = `rgba(135, 206, 250, ${alpha * 0.7})`; // light blue highlight
-                   ctx.beginPath();
-                   ctx.arc(point.x, point.y, dropletSize * 0.6, 0, Math.PI * 2);
-                   ctx.fill();
+                  // Add inner highlight
+                  ctx.fillStyle = `rgba(135, 206, 250, ${alpha * 0.7})`; // light blue highlight
+                  ctx.beginPath();
+                  ctx.arc(point.x, point.y, dropletSize * 0.6, 0, Math.PI * 2);
+                  ctx.fill();
 
-                   // Add subtle glow effect
-                   ctx.shadowColor = `rgba(0, 191, 255, ${alpha * 0.4})`;
-                   ctx.shadowBlur = dropletSize * 1.2;
-                   ctx.fillStyle = `rgba(0, 191, 255, ${alpha * 0.3})`;
-                   ctx.beginPath();
-                   ctx.arc(point.x, point.y, dropletSize * 1.1, 0, Math.PI * 2);
-                   ctx.fill();
+                  // Add subtle glow effect
+                  ctx.shadowColor = `rgba(0, 191, 255, ${alpha * 0.4})`;
+                  ctx.shadowBlur = dropletSize * 1.2;
+                  ctx.fillStyle = `rgba(0, 191, 255, ${alpha * 0.3})`;
+                  ctx.beginPath();
+                  ctx.arc(point.x, point.y, dropletSize * 1.1, 0, Math.PI * 2);
+                  ctx.fill();
 
-                   ctx.restore();
-                 }
-               }
+                  ctx.restore();
+                }
+              }
             }
           }
         }
@@ -1643,53 +2218,56 @@ export default function TubeDropDisplayMVP() {
       }
     }
 
-    // Draw pattern points and generated paths (only in path mode)
-    if (viewMode === 'path') {
+    // Draw pattern points and generated paths (in path mode only for pattern setup)
+    if (viewMode === 'path' && patternMode) {
       // Draw pattern start/end points
-      if (patternMode) {
-        if (patternStartPoint) {
-          ctx.fillStyle = "#10b981"; // emerald-500
-          drawCircle(ctx, patternStartPoint.x, patternStartPoint.y, 8, 1);
-          ctx.fillStyle = "#ffffff";
-          ctx.font = "12px monospace";
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.fillText("START", patternStartPoint.x, patternStartPoint.y - 15);
-        }
-
-        if (patternEndPoint) {
-          ctx.fillStyle = "#ef4444"; // red-500
-          drawCircle(ctx, patternEndPoint.x, patternEndPoint.y, 8, 1);
-          ctx.fillStyle = "#ffffff";
-          ctx.font = "12px monospace";
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.fillText("END", patternEndPoint.x, patternEndPoint.y - 15);
-        }
-
-        // Draw connection line between start and end points
-        if (patternStartPoint && patternEndPoint) {
-          ctx.strokeStyle = '#ffffff';
-          ctx.lineWidth = 2;
-          ctx.setLineDash([5, 5]);
-          ctx.beginPath();
-          ctx.moveTo(patternStartPoint.x, patternStartPoint.y);
-          ctx.lineTo(patternEndPoint.x, patternEndPoint.y);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
-
-        // Pattern control points are now handled as manual points
+      if (patternStartPoint) {
+        ctx.fillStyle = "#10b981"; // emerald-500
+        drawCircle(ctx, patternStartPoint.x, patternStartPoint.y, 8, 1);
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "12px monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("START", patternStartPoint.x, patternStartPoint.y - 15);
       }
 
-      // Draw control points (both manual and pattern points)
+      if (patternEndPoint) {
+        ctx.fillStyle = "#ef4444"; // red-500
+        drawCircle(ctx, patternEndPoint.x, patternEndPoint.y, 8, 1);
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "12px monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("END", patternEndPoint.x, patternEndPoint.y - 15);
+      }
+
+      // Draw connection line between start and end points
+      if (patternStartPoint && patternEndPoint) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.moveTo(patternStartPoint.x, patternStartPoint.y);
+        ctx.lineTo(patternEndPoint.x, patternEndPoint.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // Draw control points (in both content and path modes)
+    if ((viewMode === 'content' || viewMode === 'path') && points.length >= 2) {
       for (let i = 0; i < points.length; i++) {
         const p = points[i];
-        ctx.fillStyle = i === hoverIdx ? "#ef4444" : "#0ea5e9"; // red-500 : sky-500
-        drawCircle(ctx, p.x, p.y, 6, 1);
+        // Use different opacity for content mode (more subtle)
+        const isContentMode = viewMode === 'content';
+        const pointColor = i === hoverIdx ? "#ef4444" : "#0ea5e9"; // red-500 : sky-500
+        ctx.fillStyle = pointColor;
+        ctx.globalAlpha = isContentMode ? 0.6 : 1.0;
+        drawCircle(ctx, p.x, p.y, isContentMode ? 4 : 6, 1);
+        ctx.globalAlpha = 1.0;
 
-        // Draw point index for debugging
-        if (points.length > 1) {
+        // Draw point index (only in path mode for clarity)
+        if (viewMode === 'path' && points.length > 1) {
           ctx.fillStyle = "#ffffff";
           ctx.font = "12px monospace";
           ctx.textAlign = "center";
@@ -1698,7 +2276,69 @@ export default function TubeDropDisplayMVP() {
         }
       }
     }
-  }, [points, resampledPath, dropSchedule, sampleStepPx, mmPerPixel, hoverIdx, canvasW, canvasH, viewMode, contentObjects, selectedObjectId, patternMode, selectedPatternType, patternStartPoint, patternEndPoint, patternParams]);
+
+    // Draw grid overlay for Path Editor and Content Editor
+    if ((viewMode === 'path' || viewMode === 'content') && showPathGrid && points.length >= 2) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(100, 200, 255, 0.3)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 4]);
+
+      // Draw segment divisions along the path
+      let accumulatedLength = 0;
+      const smooth = sampleCatmullRom(points, 24);
+
+      for (let i = 0; i < pathSegmentLengths.length; i++) {
+        accumulatedLength += pathSegmentLengths[i];
+        const totalPathLength = pathSegmentLengths.reduce((sum, len) => sum + len, 0);
+        const ratio = accumulatedLength / totalPathLength;
+
+        // Find position on path at this ratio
+        let targetLength = 0;
+        let currentLength = 0;
+        for (let j = 1; j < smooth.length; j++) {
+          const dx = smooth[j].x - smooth[j - 1].x;
+          const dy = smooth[j].y - smooth[j - 1].y;
+          const segLen = Math.sqrt(dx * dx + dy * dy);
+          currentLength += segLen;
+        }
+
+        targetLength = currentLength * ratio;
+        currentLength = 0;
+
+        for (let j = 1; j < smooth.length; j++) {
+          const dx = smooth[j].x - smooth[j - 1].x;
+          const dy = smooth[j].y - smooth[j - 1].y;
+          const segLen = Math.sqrt(dx * dx + dy * dy);
+
+          if (currentLength + segLen >= targetLength) {
+            const t = (targetLength - currentLength) / segLen;
+            const x = lerp(smooth[j - 1].x, smooth[j].x, t);
+            const y = lerp(smooth[j - 1].y, smooth[j].y, t);
+
+            // Draw perpendicular line at segment boundary
+            const perpX = -dy / segLen * 20;
+            const perpY = dx / segLen * 20;
+
+            ctx.beginPath();
+            ctx.moveTo(x - perpX, y - perpY);
+            ctx.lineTo(x + perpX, y + perpY);
+            ctx.stroke();
+
+            // Draw segment length label
+            ctx.fillStyle = "rgba(100, 200, 255, 0.8)";
+            ctx.font = "11px monospace";
+            ctx.textAlign = "center";
+            ctx.fillText(`${pathSegmentLengths[i].toFixed(1)}cm`, x, y - 25);
+            break;
+          }
+          currentLength += segLen;
+        }
+      }
+
+      ctx.restore();
+    }
+  }, [points, resampledPath, dropSchedule, sampleStepPx, mmPerPixel, hoverIdx, canvasW, canvasH, viewMode, contentObjects, selectedObjectId, patternMode, selectedPatternType, patternStartPoint, patternEndPoint, patternParams, showPathGrid, pathSegmentLengths]);
 
   // ----------------- Drawing: tube visualization -----------------
   useEffect(() => {
@@ -1737,46 +2377,46 @@ export default function TubeDropDisplayMVP() {
       });
 
       if (points.length >= 2 && resampledPath && resampledPath.length > 0 && imgData && fSignal && gSignal && fSignal.length > 0 && gSignal.length > 0) {
-      // Calculate total path length
-      let totalLength = 0;
-      for (let i = 1; i < resampledPath.length; i++) {
-        const dx = resampledPath[i].x - resampledPath[i - 1].x;
-        const dy = resampledPath[i].y - resampledPath[i - 1].y;
-        totalLength += Math.sqrt(dx * dx + dy * dy);
-      }
+        // Calculate total path length
+        let totalLength = 0;
+        for (let i = 1; i < resampledPath.length; i++) {
+          const dx = resampledPath[i].x - resampledPath[i - 1].x;
+          const dy = resampledPath[i].y - resampledPath[i - 1].y;
+          totalLength += Math.sqrt(dx * dx + dy * dy);
+        }
 
-      // Calculate canvas width based on total length (with some padding)
-      const scale = tubeVisualizationScale || 1; // user-adjustable scale with fallback
-      const baseWidth = 800; // Fixed base width, independent of parent container
-      const canvasWidth = Math.max(baseWidth, totalLength * scale + 100); // minimum width + padding
-      const canvasHeight = 120; // fixed height
+        // Calculate canvas width based on total length (with some padding)
+        const scale = tubeVisualizationScale || 1; // user-adjustable scale with fallback
+        const baseWidth = 800; // Fixed base width, independent of parent container
+        const canvasWidth = Math.max(baseWidth, totalLength * scale + 100); // minimum width + padding
+        const canvasHeight = 120; // fixed height
 
-      // Ensure minimum canvas size
-      const minWidth = 400;
-      const finalWidth = Math.max(minWidth, canvasWidth);
+        // Ensure minimum canvas size
+        const minWidth = 400;
+        const finalWidth = Math.max(minWidth, canvasWidth);
 
-      canvas.width = finalWidth * dpr;
-      canvas.height = canvasHeight * dpr;
-      ctx.scale(dpr, dpr);
+        canvas.width = finalWidth * dpr;
+        canvas.height = canvasHeight * dpr;
+        ctx.scale(dpr, dpr);
 
-      // Clear canvas
-      ctx.fillStyle = "#000000";
-      ctx.fillRect(0, 0, finalWidth, canvasHeight);
+        // Clear canvas
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, finalWidth, canvasHeight);
 
-      // Draw tube as a straight line
-      const tubeHeight = 40;
-      const tubeY = canvasHeight / 2;
-      const margin = 50;
-      const tubeWidth = finalWidth - margin * 2;
+        // Draw tube as a straight line
+        const tubeHeight = 40;
+        const tubeY = canvasHeight / 2;
+        const margin = 50;
+        const tubeWidth = finalWidth - margin * 2;
 
-      // Draw tube outline
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 2;
-      ctx.strokeRect(margin, tubeY - tubeHeight / 2, tubeWidth, tubeHeight);
+        // Draw tube outline
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(margin, tubeY - tubeHeight / 2, tubeWidth, tubeHeight);
 
-      // Draw tube fill
-      ctx.fillStyle = "#1a1a1a";
-      ctx.fillRect(margin, tubeY - tubeHeight / 2, tubeWidth, tubeHeight);
+        // Draw tube fill
+        ctx.fillStyle = "#1a1a1a";
+        ctx.fillRect(margin, tubeY - tubeHeight / 2, tubeWidth, tubeHeight);
 
         // Draw droplets along the tube synchronized with display result
         if (fSignal && gSignal && fSignal.length > 0 && gSignal.length > 0) {
@@ -1826,82 +2466,82 @@ export default function TubeDropDisplayMVP() {
           }
         }
 
-      // Draw start and end markers
-      ctx.fillStyle = "#10b981"; // green for start
-      ctx.beginPath();
-      ctx.arc(margin, tubeY, 8, 0, Math.PI * 2);
-      ctx.fill();
+        // Draw start and end markers
+        ctx.fillStyle = "#10b981"; // green for start
+        ctx.beginPath();
+        ctx.arc(margin, tubeY, 8, 0, Math.PI * 2);
+        ctx.fill();
 
-      ctx.fillStyle = "#ef4444"; // red for end
-      const endX = margin + totalLength * scale;
-      ctx.beginPath();
-      ctx.arc(endX, tubeY, 8, 0, Math.PI * 2);
-      ctx.fill();
+        ctx.fillStyle = "#ef4444"; // red for end
+        const endX = margin + totalLength * scale;
+        ctx.beginPath();
+        ctx.arc(endX, tubeY, 8, 0, Math.PI * 2);
+        ctx.fill();
 
-      // Draw labels
-      ctx.fillStyle = "#ffffff";
-      ctx.font = "12px monospace";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText("START", margin, tubeY - 20);
-      ctx.fillText("END", endX, tubeY - 20);
+        // Draw labels
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "12px monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("START", margin, tubeY - 20);
+        ctx.fillText("END", endX, tubeY - 20);
 
-      // Draw length indicator
-      ctx.fillStyle = "#666666";
-      ctx.font = "10px monospace";
-      ctx.textAlign = "left";
-      ctx.fillText(`Length: ${totalLength.toFixed(1)}px`, margin, 20);
-      ctx.fillText(`Samples: ${fSignal ? fSignal.length : 0}`, margin, 35);
-      ctx.fillText(`Canvas: ${finalWidth.toFixed(0)}px wide`, margin, 50);
+        // Draw length indicator
+        ctx.fillStyle = "#666666";
+        ctx.font = "10px monospace";
+        ctx.textAlign = "left";
+        ctx.fillText(`Length: ${totalLength.toFixed(1)}px`, margin, 20);
+        ctx.fillText(`Samples: ${fSignal ? fSignal.length : 0}`, margin, 35);
+        ctx.fillText(`Canvas: ${finalWidth.toFixed(0)}px wide`, margin, 50);
 
-      // Debug info
-      if (fSignal && fSignal.length > 0) {
-        const firstF = fSignal[0];
-        const lastF = fSignal[fSignal.length - 1];
-        const firstG = gSignal ? gSignal[0] : 0;
-        const lastG = gSignal ? gSignal[gSignal.length - 1] : 0;
-        ctx.fillText(`First: f=${firstF.toFixed(2)}, g=${firstG.toFixed(2)}`, margin, 65);
-        ctx.fillText(`Last: f=${lastF.toFixed(2)}, g=${lastG.toFixed(2)}`, margin, 80);
-      }
-    } else {
-      // Show message when no content or path
-      const canvasWidth = 800; // Fixed width, independent of parent container
-      const canvasHeight = 120;
-
-      canvas.width = canvasWidth * dpr;
-      canvas.height = canvasHeight * dpr;
-      ctx.scale(dpr, dpr);
-
-      // Clear canvas
-      ctx.fillStyle = "#000000";
-      ctx.fillRect(0, 0, canvasWidth, canvasHeight);
-
-      // Draw message
-      ctx.fillStyle = "#666666";
-      ctx.font = "14px monospace";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-
-      // Debug: Log why visualization is not showing
-      const reasons = [];
-      if (points.length < 2) reasons.push("No path");
-      if (!resampledPath || resampledPath.length === 0) reasons.push("No resampled path");
-      if (!imgData) reasons.push("No content");
-      if (!fSignal || fSignal.length === 0) reasons.push("No fSignal");
-      if (!gSignal || gSignal.length === 0) reasons.push("No gSignal");
-
-      console.log('Tube Visualization not showing:', reasons);
-
-      if (!imgData) {
-        ctx.fillText("Add content (text/image) to see droplet visualization", canvasWidth / 2, canvasHeight / 2);
-      } else if (points.length < 2) {
-        ctx.fillText("Add a path to see droplet visualization", canvasWidth / 2, canvasHeight / 2);
-      } else if (!fSignal || fSignal.length === 0 || !gSignal || gSignal.length === 0) {
-        ctx.fillText("Processing signals...", canvasWidth / 2, canvasHeight / 2);
+        // Debug info
+        if (fSignal && fSignal.length > 0) {
+          const firstF = fSignal[0];
+          const lastF = fSignal[fSignal.length - 1];
+          const firstG = gSignal ? gSignal[0] : 0;
+          const lastG = gSignal ? gSignal[gSignal.length - 1] : 0;
+          ctx.fillText(`First: f=${firstF.toFixed(2)}, g=${firstG.toFixed(2)}`, margin, 65);
+          ctx.fillText(`Last: f=${lastF.toFixed(2)}, g=${lastG.toFixed(2)}`, margin, 80);
+        }
       } else {
-        ctx.fillText("Visualization error - check console", canvasWidth / 2, canvasHeight / 2);
+        // Show message when no content or path
+        const canvasWidth = 800; // Fixed width, independent of parent container
+        const canvasHeight = 120;
+
+        canvas.width = canvasWidth * dpr;
+        canvas.height = canvasHeight * dpr;
+        ctx.scale(dpr, dpr);
+
+        // Clear canvas
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+        // Draw message
+        ctx.fillStyle = "#666666";
+        ctx.font = "14px monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+
+        // Debug: Log why visualization is not showing
+        const reasons = [];
+        if (points.length < 2) reasons.push("No path");
+        if (!resampledPath || resampledPath.length === 0) reasons.push("No resampled path");
+        if (!imgData) reasons.push("No content");
+        if (!fSignal || fSignal.length === 0) reasons.push("No fSignal");
+        if (!gSignal || gSignal.length === 0) reasons.push("No gSignal");
+
+        console.log('Tube Visualization not showing:', reasons);
+
+        if (!imgData) {
+          ctx.fillText("Add content (text/image) to see droplet visualization", canvasWidth / 2, canvasHeight / 2);
+        } else if (points.length < 2) {
+          ctx.fillText("Add a path to see droplet visualization", canvasWidth / 2, canvasHeight / 2);
+        } else if (!fSignal || fSignal.length === 0 || !gSignal || gSignal.length === 0) {
+          ctx.fillText("Processing signals...", canvasWidth / 2, canvasHeight / 2);
+        } else {
+          ctx.fillText("Visualization error - check console", canvasWidth / 2, canvasHeight / 2);
+        }
       }
-    }
     } catch (error) {
       console.error('Tube Visualization error:', error);
       // Clear canvas and show error message
@@ -1942,14 +2582,14 @@ export default function TubeDropDisplayMVP() {
   const getResizeHandleAt = (x, y, obj) => {
     const handleSize = 8;
     const handles = [
-      { id: 'nw', x: obj.x - handleSize/2, y: obj.y - handleSize/2 },
-      { id: 'ne', x: obj.x + obj.width - handleSize/2, y: obj.y - handleSize/2 },
-      { id: 'sw', x: obj.x - handleSize/2, y: obj.y + obj.height - handleSize/2 },
-      { id: 'se', x: obj.x + obj.width - handleSize/2, y: obj.y + obj.height - handleSize/2 },
-      { id: 'n', x: obj.x + obj.width/2 - handleSize/2, y: obj.y - handleSize/2 },
-      { id: 's', x: obj.x + obj.width/2 - handleSize/2, y: obj.y + obj.height - handleSize/2 },
-      { id: 'e', x: obj.x + obj.width - handleSize/2, y: obj.y + obj.height/2 - handleSize/2 },
-      { id: 'w', x: obj.x - handleSize/2, y: obj.y + obj.height/2 - handleSize/2 }
+      { id: 'nw', x: obj.x - handleSize / 2, y: obj.y - handleSize / 2 },
+      { id: 'ne', x: obj.x + obj.width - handleSize / 2, y: obj.y - handleSize / 2 },
+      { id: 'sw', x: obj.x - handleSize / 2, y: obj.y + obj.height - handleSize / 2 },
+      { id: 'se', x: obj.x + obj.width - handleSize / 2, y: obj.y + obj.height - handleSize / 2 },
+      { id: 'n', x: obj.x + obj.width / 2 - handleSize / 2, y: obj.y - handleSize / 2 },
+      { id: 's', x: obj.x + obj.width / 2 - handleSize / 2, y: obj.y + obj.height - handleSize / 2 },
+      { id: 'e', x: obj.x + obj.width - handleSize / 2, y: obj.y + obj.height / 2 - handleSize / 2 },
+      { id: 'w', x: obj.x - handleSize / 2, y: obj.y + obj.height / 2 - handleSize / 2 }
     ];
 
     for (const handle of handles) {
@@ -2032,7 +2672,7 @@ export default function TubeDropDisplayMVP() {
           } else {
             // For other shapes, check if click is within expanded bounds
             if (x >= obj.x - hitMargin && x <= obj.x + obj.width + hitMargin &&
-                y >= obj.y - hitMargin && y <= obj.y + obj.height + hitMargin) {
+              y >= obj.y - hitMargin && y <= obj.y + obj.height + hitMargin) {
               clickedObject = obj;
               break;
             }
@@ -2118,7 +2758,6 @@ export default function TubeDropDisplayMVP() {
 
   const onPointerMove = (e) => {
     const { x, y } = getCanvasCoords(e);
-    setMousePos({ x, y }); // Update mouse position for line preview
 
     if (viewMode === 'content') {
       // Handle line/arrow drawing
@@ -2391,7 +3030,7 @@ export default function TubeDropDisplayMVP() {
         } else {
           // For other shapes, check if click is within expanded bounds
           if (x >= obj.x - hitMargin && x <= obj.x + obj.width + hitMargin &&
-              y >= obj.y - hitMargin && y <= obj.y + obj.height + hitMargin) {
+            y >= obj.y - hitMargin && y <= obj.y + obj.height + hitMargin) {
             clickedObject = obj;
             break;
           }
@@ -2516,7 +3155,8 @@ export default function TubeDropDisplayMVP() {
   const extractStepsFromJson = (json) => {
     const direct = Array.isArray(json?.steps) ? json.steps : null;
     const generated = Array.isArray(json?.generated?.steps) ? json.generated.steps : null;
-    let steps = direct || generated || [];
+    const ehdSteps = Array.isArray(json?.ehdSteps) ? json.ehdSteps : null;
+    let steps = direct || generated || ehdSteps || [];
     if (!steps.length) {
       steps = buildStepsFromSegments(json);
     }
@@ -2538,7 +3178,7 @@ export default function TubeDropDisplayMVP() {
         const json = JSON.parse(text);
         const steps = extractStepsFromJson(json);
         if (!steps || steps.length === 0) {
-          triggerToast("有効なステップが見つかりませんでした", "error");
+          triggerToast("No valid steps found", "error");
           appendLog("Import failed: no valid steps");
           setImportedSteps(null);
           setImportedMeta(null);
@@ -2551,14 +3191,14 @@ export default function TubeDropDisplayMVP() {
           note: json?.meta?.note || undefined,
         });
         appendLog(`Imported ${steps.length} steps from ${file.name}`);
-        triggerToast("JSONを読み込みました", "success");
+        triggerToast("Imported JSON", "success");
       } catch (e) {
-        triggerToast("JSONの読み込みに失敗しました", "error");
+        triggerToast("Failed to read JSON", "error");
         appendLog(`Import error: ${e?.message || e}`);
       }
     };
     reader.onerror = () => {
-      triggerToast("ファイル読み込みエラー", "error");
+      triggerToast("File read error", "error");
     };
     reader.readAsText(file);
   };
@@ -2567,6 +3207,40 @@ export default function TubeDropDisplayMVP() {
   const onImageLoad = (file) => {
     const img = new Image();
     img.onload = () => setImgObj(img);
+    img.src = URL.createObjectURL(file);
+  };
+
+  // Handle image upload for content objects
+  const handleImageUpload = (file) => {
+    if (!file || !file.type.startsWith('image/')) {
+      triggerToast("Please select a valid image file", "error");
+      return;
+    }
+
+    const img = new Image();
+    img.onload = () => {
+      // Create image content object
+      const newImageObj = {
+        id: `img_${Date.now()}`,
+        type: 'image',
+        x: canvasW / 2 - img.width / 2, // Center on canvas
+        y: canvasH / 2 - img.height / 2,
+        width: img.width,
+        height: img.height,
+        image: img,
+        rotation: 0,
+        opacity: 1.0,
+        brightness: 1.0,
+        contrast: 1.0
+      };
+
+      setContentObjects(prev => [...prev, newImageObj]);
+      setSelectedObjectId(newImageObj.id);
+      triggerToast("Image added to canvas", "success");
+    };
+    img.onerror = () => {
+      triggerToast("Failed to load image", "error");
+    };
     img.src = URL.createObjectURL(file);
   };
 
@@ -2672,451 +3346,714 @@ export default function TubeDropDisplayMVP() {
       <div className="absolute inset-0 bg-gradient-to-br from-black via-gray-900/20 to-black pointer-events-none" />
 
       <div className="relative max-w-7xl mx-auto p-6 space-y-8">
-         <header className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
-           <div className="space-y-2">
-             <h1 className="text-4xl lg:text-5xl font-bold tracking-tight bg-gradient-to-r from-white to-white/70 bg-clip-text text-transparent">
-               FiberDrops
-             </h1>
-             <p className="text-white/60 text-lg">Draw 2D with a single tube → Synthesize & visualize 1D droplet schedule</p>
-           </div>
-           <div className="flex items-center gap-6">
-             {/* ESP32 Connection Panel */}
-             <div className="bg-black/40 border border-white/10 rounded-xl p-4 flex items-center gap-4">
-               <div className="flex items-center gap-2">
-                 <span className="text-white/70 text-sm font-medium">ESP32 IP:</span>
-                 <input
-                   type="text"
-                   className="input-field w-32 text-center text-sm"
-                   placeholder="192.168.0.x"
-                   value={espIp}
-                   onChange={(e) => setEspIp(e.target.value.trim())}
-                 />
-               </div>
-               {wsStatus !== "connected" ? (
-                 <button
-                   onClick={connectWs}
-                   disabled={wsStatus === "connecting"}
-                   className={`px-4 py-2 rounded-lg text-sm font-medium border transition-colors ${wsStatus === "connecting" ? 'bg-white/10 text-white/50 border-white/10 cursor-not-allowed' : 'bg-white/20 text-white border-white/30 hover:bg-white/30'}`}
-                 >{wsStatus === "connecting" ? 'Connecting…' : 'Connect'}</button>
-               ) : (
-                 <button
-                   onClick={disconnectWs}
-                   className="px-4 py-2 rounded-lg text-sm font-medium bg-white/10 text-white/80 border border-white/20 hover:bg-white/20 transition-colors"
-                 >Disconnect</button>
-               )}
-               <div className={`text-xs px-3 py-1 rounded-full font-medium ${wsStatus === 'connected' ? 'bg-emerald-600/30 text-emerald-200' : wsStatus === 'connecting' ? 'bg-yellow-600/30 text-yellow-200' : 'bg-white/10 text-white/60'}`}>
-                 {wsStatus === 'connected' ? `Connected: ${espIp}` : wsStatus === 'connecting' ? 'Connecting...' : 'No device'}
-               </div>
-             </div>
-           </div>
-         </header>
+        <header className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
+          <div className="space-y-2">
+            <h1 className="text-4xl lg:text-5xl font-bold tracking-tight bg-gradient-to-r from-white to-white/70 bg-clip-text text-transparent">
+              FiberDrops
+            </h1>
+            <p className="text-white/60 text-lg">Draw 2D with a single tube → Synthesize & visualize 1D droplet schedule</p>
+          </div>
+          <div className="flex items-center gap-6">
+            {/* ESP32 Connection Panel */}
+            <div className="bg-black/40 border border-white/10 rounded-xl p-4 flex items-center gap-4">
+              <div className="flex items-center gap-2">
+                <span className="text-white/70 text-sm font-medium">ESP32 IP:</span>
+                <input
+                  type="text"
+                  className="input-field w-32 text-center text-sm"
+                  placeholder="192.168.0.x"
+                  value={espIp}
+                  onChange={(e) => setEspIp(e.target.value.trim())}
+                />
+              </div>
+              {wsStatus !== "connected" ? (
+                <button
+                  onClick={connectWs}
+                  disabled={wsStatus === "connecting"}
+                  className={`px-4 py-2 rounded-lg text-sm font-medium border transition-colors ${wsStatus === "connecting" ? 'bg-white/10 text-white/50 border-white/10 cursor-not-allowed' : 'bg-white/20 text-white border-white/30 hover:bg-white/30'}`}
+                >{wsStatus === "connecting" ? 'Connecting…' : 'Connect'}</button>
+              ) : (
+                <button
+                  onClick={disconnectWs}
+                  className="px-4 py-2 rounded-lg text-sm font-medium bg-white/10 text-white/80 border border-white/20 hover:bg-white/20 transition-colors"
+                >Disconnect</button>
+              )}
+              <div className={`text-xs px-3 py-1 rounded-full font-medium ${wsStatus === 'connected' ? 'bg-emerald-600/30 text-emerald-200' : wsStatus === 'connecting' ? 'bg-yellow-600/30 text-yellow-200' : 'bg-white/10 text-white/60'}`}>
+                {wsStatus === 'connected' ? `Connected: ${espIp}` : wsStatus === 'connecting' ? 'Connecting...' : 'No device'}
+              </div>
+            </div>
+          </div>
+        </header>
 
         {/* Main Layout */}
         <div className="flex gap-6">
           {/* Left Sidebar - Controls */}
           <div className="w-64 flex-shrink-0 space-y-6">
             <section className="control-panel">
-            <h2 className="section-title">
-              <div className="w-2 h-2 bg-white/60 rounded-full" />
-              Tools & Settings
-            </h2>
+              <h2 className="section-title">
+                <div className="w-2 h-2 bg-white/60 rounded-full" />
+                Tools & Settings
+              </h2>
 
-            {/* Content Editing Controls */}
-            {viewMode === 'content' && (
-              <div className="space-y-6 mb-6">
-                {/* Tool Selection */}
-                <div>
-                  <label className="block text-sm font-medium text-white/80 mb-3">Tools</label>
-                  <p className="text-xs text-white/50 mb-3">
-                    {toolMode === 'select' ? 'Select mode: Click objects to select and edit' :
-                     toolMode === 'line' || toolMode === 'arrow' ? 'Insert mode: Drag to draw line/arrow' :
-                     'Insert mode: Click to create new object'}
-                  </p>
-                  <div className="grid grid-cols-6 gap-2">
-                    {[
-                      { id: 'select', label: 'Select', icon: '↖' },
-                      { id: 'text', label: 'Text', icon: 'T' },
-                      { id: 'rectangle', label: 'Rect', icon: '▭' },
-                      { id: 'circle', label: 'Circle', icon: '○' },
-                      { id: 'line', label: 'Line', icon: '—' },
-                      { id: 'arrow', label: 'Arrow', icon: '→' }
-                    ].map(tool => (
-                      <button
-                        key={tool.id}
-                        onClick={() => {
-                          setToolMode(tool.id);
-                          if (tool.id === 'select') {
-                            // Select mode: clear selection to allow clicking on any object
-                            setSelectedObjectId(null);
-                          } else {
-                            // Insert mode: find and select the first object of this type
-                            const firstObjectOfType = contentObjects.find(obj => obj.type === tool.id);
-                            if (firstObjectOfType) {
-                              setSelectedObjectId(firstObjectOfType.id);
-                            } else {
-                              // If no object of this type exists, clear selection
-                              setSelectedObjectId(null);
-                            }
-                          }
+              {/* Content Editing Controls */}
+              {viewMode === 'content' && (
+                <div className="space-y-6 mb-6">
+                  {/* Tool Selection */}
+                  <div>
+                    <label className="block text-sm font-medium text-white/80 mb-3">Tools</label>
+                    <p className="text-xs text-white/50 mb-3">
+                      {toolMode === 'select' ? 'Select mode: Click objects to select and edit' :
+                        toolMode === 'line' || toolMode === 'arrow' ? 'Insert mode: Drag to draw line/arrow' :
+                          'Insert mode: Click to create new object'}
+                    </p>
+                    <div className="grid grid-cols-6 gap-2">
+                      {/* Hidden file input for image upload */}
+                      <input
+                        ref={imageInputRef}
+                        type="file"
+                        accept="image/*"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const file = e.target.files && e.target.files[0];
+                          if (file) handleImageUpload(file);
+                          if (e.target) e.target.value = '';
                         }}
-                        className={`px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 flex items-center justify-center ${
-                          toolMode === tool.id || (tool.id === 'select' && selectedObjectId && contentObjects.find(obj => obj.id === selectedObjectId))
+                      />
+                      {[
+                        { id: 'select', label: 'Select', icon: '↖' },
+                        { id: 'image', label: 'Image', icon: '🖼️', isUpload: true },
+                        { id: 'text', label: 'Text', icon: 'T' },
+                        { id: 'rectangle', label: 'Rect', icon: '▭' },
+                        { id: 'circle', label: 'Circle', icon: '○' },
+                        { id: 'line', label: 'Line', icon: '—' },
+                        { id: 'arrow', label: 'Arrow', icon: '→' }
+                      ].map(tool => (
+                        <button
+                          key={tool.id}
+                          onClick={() => {
+                            if (tool.isUpload) {
+                              // Image upload: trigger file input
+                              imageInputRef.current?.click();
+                            } else {
+                              setToolMode(tool.id);
+                              if (tool.id === 'select') {
+                                // Select mode: clear selection to allow clicking on any object
+                                setSelectedObjectId(null);
+                              } else {
+                                // Insert mode: find and select the first object of this type
+                                const firstObjectOfType = contentObjects.find(obj => obj.type === tool.id);
+                                if (firstObjectOfType) {
+                                  setSelectedObjectId(firstObjectOfType.id);
+                                } else {
+                                  // If no object of this type exists, clear selection
+                                  setSelectedObjectId(null);
+                                }
+                              }
+                            }
+                          }}
+                          className={`px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 flex items-center justify-center ${toolMode === tool.id || (tool.id === 'select' && selectedObjectId && contentObjects.find(obj => obj.id === selectedObjectId))
                             ? 'bg-white/20 text-white border border-white/30'
                             : 'bg-black/40 text-white/60 border border-white/10 hover:bg-black/60 hover:text-white/80'
-                        }`}
-                        title={tool.label}
-                      >
-                        {tool.icon}
-                      </button>
-                    ))}
+                            }`}
+                          title={tool.label}
+                        >
+                          {tool.icon}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                </div>
 
-                {/* Object Properties */}
-                {selectedObjectId && contentObjects.find(obj => obj.id === selectedObjectId) && (
-                  <div className="border-t border-white/10 pt-4">
-                    <h4 className="text-sm font-medium text-white/80 mb-3">Object Properties</h4>
-                    {(() => {
-                      const selectedObj = contentObjects.find(obj => obj.id === selectedObjectId);
-                      if (!selectedObj) return null;
+                  {/* Segment Grid Display Toggle */}
+                  {points.length >= 2 && (
+                    <div className="mt-4 flex items-center gap-4">
+                      <label className="flex items-center gap-2 text-sm text-white/70 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          className="accent-blue-500"
+                          checked={showPathGrid}
+                          onChange={(e) => setShowPathGrid(e.target.checked)}
+                        />
+                        Show segment grid
+                      </label>
+                      <span className="text-white/50 text-xs">
+                        {pathSegmentLengths.length > 0 ? `${pathSegmentLengths.length} segments` : ''}
+                      </span>
+                    </div>
+                  )}
 
-                      const updateObject = (updates) => {
-                        console.log('updateObject called:', updates);
-                        setContentObjects(prev => prev.map(obj =>
-                          obj.id === selectedObjectId ? { ...obj, ...updates } : obj
-                        ));
-                      };
+                  {/* Object Properties */}
+                  {selectedObjectId && contentObjects.find(obj => obj.id === selectedObjectId) && (
+                    <div className="border-t border-white/10 pt-4">
+                      <h4 className="text-sm font-medium text-white/80 mb-3">Object Properties</h4>
+                      {(() => {
+                        const selectedObj = contentObjects.find(obj => obj.id === selectedObjectId);
+                        if (!selectedObj) return null;
 
-                      return (
-                        <div className="space-y-4">
-                          {/* Text Properties */}
-                          {selectedObj.type === 'text' && (
-                            <>
-                              <div>
-                                <label className="block text-xs font-medium text-white/70 mb-1">Text Content</label>
-                                <input
-                                  type="text"
-                                  className="input-field w-full text-sm"
-                                  value={selectedObj.text}
-                                  onChange={(e) => updateObject({ text: e.target.value })}
-                                />
-                              </div>
-                              <div className="grid grid-cols-2 gap-4">
+                        const updateObject = (updates) => {
+                          console.log('updateObject called:', updates);
+                          setContentObjects(prev => prev.map(obj =>
+                            obj.id === selectedObjectId ? { ...obj, ...updates } : obj
+                          ));
+                        };
+
+                        return (
+                          <div className="space-y-4">
+                            {/* Text Properties */}
+                            {selectedObj.type === 'text' && (
+                              <>
                                 <div>
-                                  <label className="block text-xs font-medium text-white/70 mb-1">Font Size</label>
+                                  <label className="block text-xs font-medium text-white/70 mb-1">Text Content</label>
                                   <input
-                                    type="number"
+                                    type="text"
                                     className="input-field w-full text-sm"
-                                    value={selectedObj.fontSize}
-                                    onChange={(e) => updateObject({ fontSize: parseInt(e.target.value) })}
+                                    value={selectedObj.text}
+                                    onChange={(e) => updateObject({ text: e.target.value })}
                                   />
                                 </div>
+                                <div className="grid grid-cols-2 gap-4">
+                                  <div>
+                                    <label className="block text-xs font-medium text-white/70 mb-1">Font Size</label>
+                                    <input
+                                      type="number"
+                                      className="input-field w-full text-sm"
+                                      value={selectedObj.fontSize}
+                                      onChange={(e) => updateObject({ fontSize: parseInt(e.target.value) })}
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-xs font-medium text-white/70 mb-1">Font Weight</label>
+                                    <select
+                                      className="input-field w-full text-sm"
+                                      value={selectedObj.fontWeight}
+                                      onChange={(e) => updateObject({ fontWeight: e.target.value })}
+                                    >
+                                      <option value="normal">Normal</option>
+                                      <option value="bold">Bold</option>
+                                      <option value="lighter">Light</option>
+                                    </select>
+                                  </div>
+                                </div>
                                 <div>
-                                  <label className="block text-xs font-medium text-white/70 mb-1">Font Weight</label>
-                                  <select
-                                    className="input-field w-full text-sm"
-                                    value={selectedObj.fontWeight}
-                                    onChange={(e) => updateObject({ fontWeight: e.target.value })}
-                                  >
-                                    <option value="normal">Normal</option>
-                                    <option value="bold">Bold</option>
-                                    <option value="lighter">Light</option>
-                                  </select>
+                                  <label className="block text-xs font-medium text-white/70 mb-1">Text Alignment</label>
+                                  <div className="flex gap-2">
+                                    <button
+                                      onClick={() => updateObject({ textAlign: 'left' })}
+                                      className={`px-3 py-1 rounded text-sm ${selectedObj.textAlign === 'left'
+                                        ? 'bg-white/20 text-white'
+                                        : 'bg-black/40 text-white/60 hover:bg-black/60'
+                                        }`}
+                                    >
+                                      L
+                                    </button>
+                                    <button
+                                      onClick={() => updateObject({ textAlign: 'center' })}
+                                      className={`px-3 py-1 rounded text-sm ${selectedObj.textAlign === 'center'
+                                        ? 'bg-white/20 text-white'
+                                        : 'bg-black/40 text-white/60 hover:bg-black/60'
+                                        }`}
+                                    >
+                                      C
+                                    </button>
+                                    <button
+                                      onClick={() => updateObject({ textAlign: 'right' })}
+                                      className={`px-3 py-1 rounded text-sm ${selectedObj.textAlign === 'right'
+                                        ? 'bg-white/20 text-white'
+                                        : 'bg-black/40 text-white/60 hover:bg-black/60'
+                                        }`}
+                                    >
+                                      R
+                                    </button>
+                                  </div>
                                 </div>
-                              </div>
-                              <div>
-                                <label className="block text-xs font-medium text-white/70 mb-1">Text Alignment</label>
-                                <div className="flex gap-2">
-                                  <button
-                                    onClick={() => updateObject({ textAlign: 'left' })}
-                                    className={`px-3 py-1 rounded text-sm ${
-                                      selectedObj.textAlign === 'left'
-                                        ? 'bg-white/20 text-white'
-                                        : 'bg-black/40 text-white/60 hover:bg-black/60'
-                                    }`}
-                                  >
-                                    L
-                                  </button>
-                                  <button
-                                    onClick={() => updateObject({ textAlign: 'center' })}
-                                    className={`px-3 py-1 rounded text-sm ${
-                                      selectedObj.textAlign === 'center'
-                                        ? 'bg-white/20 text-white'
-                                        : 'bg-black/40 text-white/60 hover:bg-black/60'
-                                    }`}
-                                  >
-                                    C
-                                  </button>
-                                  <button
-                                    onClick={() => updateObject({ textAlign: 'right' })}
-                                    className={`px-3 py-1 rounded text-sm ${
-                                      selectedObj.textAlign === 'right'
-                                        ? 'bg-white/20 text-white'
-                                        : 'bg-black/40 text-white/60 hover:bg-black/60'
-                                    }`}
-                                  >
-                                    R
-                                  </button>
+                                <div>
+                                  <label className="block text-xs font-medium text-white/70 mb-1">Text Color</label>
+                                  <input
+                                    type="color"
+                                    className="w-full h-8 rounded border border-white/20"
+                                    value={selectedObj.color}
+                                    onChange={(e) => updateObject({ color: e.target.value })}
+                                  />
                                 </div>
-                              </div>
+                              </>
+                            )}
+
+                            {/* Image Properties */}
+                            {selectedObj.type === 'image' && (
+                              <>
+                                <div className="grid grid-cols-2 gap-4">
+                                  <div>
+                                    <label className="block text-xs font-medium text-white/70 mb-1">Opacity</label>
+                                    <input
+                                      type="range"
+                                      min="0"
+                                      max="1"
+                                      step="0.1"
+                                      className="w-full"
+                                      value={selectedObj.opacity || 1.0}
+                                      onChange={(e) => updateObject({ opacity: parseFloat(e.target.value) })}
+                                    />
+                                    <div className="text-xs text-white/50 text-center">
+                                      {Math.round((selectedObj.opacity || 1.0) * 100)}%
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <label className="block text-xs font-medium text-white/70 mb-1">Brightness</label>
+                                    <input
+                                      type="range"
+                                      min="0"
+                                      max="2"
+                                      step="0.1"
+                                      className="w-full"
+                                      value={selectedObj.brightness || 1.0}
+                                      onChange={(e) => updateObject({ brightness: parseFloat(e.target.value) })}
+                                    />
+                                    <div className="text-xs text-white/50 text-center">
+                                      {Math.round((selectedObj.brightness || 1.0) * 100)}%
+                                    </div>
+                                  </div>
+                                </div>
+                                <div>
+                                  <label className="block text-xs font-medium text-white/70 mb-1">Contrast</label>
+                                  <input
+                                    type="range"
+                                    min="0"
+                                    max="2"
+                                    step="0.1"
+                                    className="w-full"
+                                    value={selectedObj.contrast || 1.0}
+                                    onChange={(e) => updateObject({ contrast: parseFloat(e.target.value) })}
+                                  />
+                                  <div className="text-xs text-white/50 text-center">
+                                    {Math.round((selectedObj.contrast || 1.0) * 100)}%
+                                  </div>
+                                </div>
+                                <div className="grid grid-cols-2 gap-4">
+                                  <div>
+                                    <label className="block text-xs font-medium text-white/70 mb-1">Width</label>
+                                    <input
+                                      type="number"
+                                      className="input-field w-full text-sm"
+                                      value={Math.round(selectedObj.width)}
+                                      onChange={(e) => updateObject({ width: parseInt(e.target.value) })}
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-xs font-medium text-white/70 mb-1">Height</label>
+                                    <input
+                                      type="number"
+                                      className="input-field w-full text-sm"
+                                      value={Math.round(selectedObj.height)}
+                                      onChange={(e) => updateObject({ height: parseInt(e.target.value) })}
+                                    />
+                                  </div>
+                                </div>
+                              </>
+                            )}
+
+                            {/* Shape Properties (Rectangle & Circle) */}
+                            {(selectedObj.type === 'rectangle' || selectedObj.type === 'circle') && (
                               <div>
-                                <label className="block text-xs font-medium text-white/70 mb-1">Text Color</label>
+                                <label className="block text-xs font-medium text-white/70 mb-1">
+                                  Grayscale (10 levels): L{Math.round(((selectedObj.grayscaleValue || 0) * 10))}
+                                </label>
                                 <input
-                                  type="color"
-                                  className="w-full h-8 rounded border border-white/20"
-                                  value={selectedObj.color}
-                                  onChange={(e) => updateObject({ color: e.target.value })}
+                                  type="range"
+                                  min={0}
+                                  max={10}
+                                  step={1}
+                                  value={Math.round((selectedObj.grayscaleValue || 0) * 10)}
+                                  onChange={(e) => {
+                                    const lv = parseInt(e.target.value);
+                                    const clamped = Math.max(0, Math.min(10, isNaN(lv) ? 0 : lv));
+                                    updateObject({ grayscaleValue: clamped / 10 });
+                                  }}
+                                  className="w-full h-2 bg-black/40 rounded-lg appearance-none cursor-pointer slider"
+                                />
+                                <div className="flex justify-between text-xs text-white/40 mt-1">
+                                  <span>Light</span>
+                                  <span>Dark</span>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Line Properties */}
+                            {selectedObj.type === 'line' && (
+                              <div>
+                                <label className="block text-xs font-medium text-white/70 mb-1">
+                                  Line Width: {selectedObj.strokeWidth || 2}px
+                                </label>
+                                <input
+                                  type="range"
+                                  min={1}
+                                  max={10}
+                                  step={1}
+                                  value={selectedObj.strokeWidth || 2}
+                                  onChange={(e) => updateObject({ strokeWidth: parseInt(e.target.value) })}
+                                  className="w-full h-2 bg-black/40 rounded-lg appearance-none cursor-pointer slider"
                                 />
                               </div>
-                            </>
-                          )}
+                            )}
 
-                          {/* Shape Properties (Rectangle & Circle) */}
-                          {(selectedObj.type === 'rectangle' || selectedObj.type === 'circle') && (
-                            <div>
-                              <label className="block text-xs font-medium text-white/70 mb-1">
-                                Grayscale: {((selectedObj.grayscaleValue || 0) * 100).toFixed(0)}%
-                              </label>
-                              <input
-                                type="range"
-                                min={0}
-                                max={1}
-                                step={0.01}
-                                value={selectedObj.grayscaleValue || 0}
-                                onChange={(e) => updateObject({ grayscaleValue: parseFloat(e.target.value) })}
-                                className="w-full h-2 bg-black/40 rounded-lg appearance-none cursor-pointer slider"
-                              />
-                              <div className="flex justify-between text-xs text-white/40 mt-1">
-                                <span>Black</span>
-                                <span>White</span>
+                            {/* Arrow Properties */}
+                            {selectedObj.type === 'arrow' && (
+                              <div>
+                                <label className="block text-xs font-medium text-white/70 mb-1">
+                                  Line Width: {selectedObj.strokeWidth || 2}px
+                                </label>
+                                <input
+                                  type="range"
+                                  min={1}
+                                  max={10}
+                                  step={1}
+                                  value={selectedObj.strokeWidth || 2}
+                                  onChange={(e) => updateObject({ strokeWidth: parseInt(e.target.value) })}
+                                  className="w-full h-2 bg-black/40 rounded-lg appearance-none cursor-pointer slider"
+                                />
+                              </div>
+                            )}
+
+
+                            {/* Size Properties */}
+                            <div className="grid grid-cols-2 gap-4">
+                              <div>
+                                <label className="block text-xs font-medium text-white/70 mb-1">
+                                  Width: {pxToMm(selectedObj.width, mmPerPixel).toFixed(1)}mm
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  className="input-field w-full text-sm"
+                                  value={pxToMm(selectedObj.width, mmPerPixel)}
+                                  onChange={(e) => updateObject({ width: Math.round(mmToPx(parseFloat(e.target.value), mmPerPixel)) })}
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-medium text-white/70 mb-1">
+                                  Height: {pxToMm(selectedObj.height, mmPerPixel).toFixed(1)}mm
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  className="input-field w-full text-sm"
+                                  value={pxToMm(selectedObj.height, mmPerPixel)}
+                                  onChange={(e) => updateObject({ height: Math.round(mmToPx(parseFloat(e.target.value), mmPerPixel)) })}
+                                />
                               </div>
                             </div>
-                          )}
 
-                          {/* Line Properties */}
-                          {selectedObj.type === 'line' && (
+                            {/* Position Properties */}
+                            <div className="grid grid-cols-2 gap-4">
+                              <div>
+                                <label className="block text-xs font-medium text-white/70 mb-1">
+                                  X Position: {pxToMm(selectedObj.x, mmPerPixel).toFixed(1)}mm
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  className="input-field w-full text-sm"
+                                  value={pxToMm(selectedObj.x, mmPerPixel)}
+                                  onChange={(e) => updateObject({ x: Math.round(mmToPx(parseFloat(e.target.value), mmPerPixel)) })}
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-medium text-white/70 mb-1">
+                                  Y Position: {pxToMm(selectedObj.y, mmPerPixel).toFixed(1)}mm
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  className="input-field w-full text-sm"
+                                  value={pxToMm(selectedObj.y, mmPerPixel)}
+                                  onChange={(e) => updateObject({ y: Math.round(mmToPx(parseFloat(e.target.value), mmPerPixel)) })}
+                                />
+                              </div>
+                            </div>
+
+                            {/* Rotation */}
                             <div>
                               <label className="block text-xs font-medium text-white/70 mb-1">
-                                Line Width: {selectedObj.strokeWidth || 2}px
+                                Rotation: {selectedObj.rotation}°
                               </label>
                               <input
                                 type="range"
-                                min={1}
-                                max={10}
-                                step={1}
-                                value={selectedObj.strokeWidth || 2}
-                                onChange={(e) => updateObject({ strokeWidth: parseInt(e.target.value) })}
+                                min={-180}
+                                max={180}
+                                step={5}
+                                value={selectedObj.rotation}
+                                onChange={(e) => updateObject({ rotation: parseInt(e.target.value) })}
                                 className="w-full h-2 bg-black/40 rounded-lg appearance-none cursor-pointer slider"
                               />
                             </div>
-                          )}
-
-                          {/* Arrow Properties */}
-                          {selectedObj.type === 'arrow' && (
-                            <div>
-                              <label className="block text-xs font-medium text-white/70 mb-1">
-                                Line Width: {selectedObj.strokeWidth || 2}px
-                              </label>
-                              <input
-                                type="range"
-                                min={1}
-                                max={10}
-                                step={1}
-                                value={selectedObj.strokeWidth || 2}
-                                onChange={(e) => updateObject({ strokeWidth: parseInt(e.target.value) })}
-                                className="w-full h-2 bg-black/40 rounded-lg appearance-none cursor-pointer slider"
-                              />
-                            </div>
-                          )}
-
-
-                          {/* Size Properties */}
-                          <div className="grid grid-cols-2 gap-4">
-                            <div>
-                              <label className="block text-xs font-medium text-white/70 mb-1">
-                                Width: {pxToMm(selectedObj.width, mmPerPixel).toFixed(1)}mm
-                              </label>
-                              <input
-                                type="number"
-                                step="0.1"
-                                className="input-field w-full text-sm"
-                                value={pxToMm(selectedObj.width, mmPerPixel)}
-                                onChange={(e) => updateObject({ width: Math.round(mmToPx(parseFloat(e.target.value), mmPerPixel)) })}
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-xs font-medium text-white/70 mb-1">
-                                Height: {pxToMm(selectedObj.height, mmPerPixel).toFixed(1)}mm
-                              </label>
-                              <input
-                                type="number"
-                                step="0.1"
-                                className="input-field w-full text-sm"
-                                value={pxToMm(selectedObj.height, mmPerPixel)}
-                                onChange={(e) => updateObject({ height: Math.round(mmToPx(parseFloat(e.target.value), mmPerPixel)) })}
-                              />
-                            </div>
                           </div>
+                        );
+                      })()}
+                    </div>
+                  )}
 
-                          {/* Position Properties */}
-                          <div className="grid grid-cols-2 gap-4">
-                            <div>
-                              <label className="block text-xs font-medium text-white/70 mb-1">
-                                X Position: {pxToMm(selectedObj.x, mmPerPixel).toFixed(1)}mm
-                              </label>
-                              <input
-                                type="number"
-                                step="0.1"
-                                className="input-field w-full text-sm"
-                                value={pxToMm(selectedObj.x, mmPerPixel)}
-                                onChange={(e) => updateObject({ x: Math.round(mmToPx(parseFloat(e.target.value), mmPerPixel)) })}
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-xs font-medium text-white/70 mb-1">
-                                Y Position: {pxToMm(selectedObj.y, mmPerPixel).toFixed(1)}mm
-                              </label>
-                              <input
-                                type="number"
-                                step="0.1"
-                                className="input-field w-full text-sm"
-                                value={pxToMm(selectedObj.y, mmPerPixel)}
-                                onChange={(e) => updateObject({ y: Math.round(mmToPx(parseFloat(e.target.value), mmPerPixel)) })}
-                              />
-                            </div>
-                          </div>
+                  {/* Global Settings */}
+                  <div className="border-t border-white/10 pt-4">
+                    <h4 className="text-sm font-medium text-white/80 mb-3">Global Settings</h4>
+                    <div className="grid grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-medium text-white/70 mb-1">
+                          Tube Length (Canvas → Physical): {canvasTubeLengthCm} cm
+                        </label>
+                        <input
+                          type="number"
+                          className="input-field w-full text-sm"
+                          value={canvasTubeLengthCm}
+                          min={1}
+                          max={1000}
+                          step={1}
+                          onChange={(e) => {
+                            const v = parseInt(e.target.value || '0');
+                            setCanvasTubeLengthCm(clamp(isNaN(v) ? 30 : v, 1, 1000));
+                          }}
+                          title="Tube length in centimeters (integers only)"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-white/70 mb-1">
+                          Brightness: {contentBrightness.toFixed(1)}
+                        </label>
+                        <input
+                          type="range"
+                          min={0.1}
+                          max={2.0}
+                          step={0.1}
+                          value={contentBrightness}
+                          onChange={(e) => setContentBrightness(parseFloat(e.target.value))}
+                          className="w-full h-2 bg-black/40 rounded-lg appearance-none cursor-pointer slider"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-white/70 mb-1">
+                          Contrast: {contentContrast.toFixed(1)}
+                        </label>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={2.0}
+                          step={0.1}
+                          value={contentContrast}
+                          onChange={(e) => setContentContrast(parseFloat(e.target.value))}
+                          className="w-full h-2 bg-black/40 rounded-lg appearance-none cursor-pointer slider"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
 
-                          {/* Rotation */}
-                          <div>
-                            <label className="block text-xs font-medium text-white/70 mb-1">
-                              Rotation: {selectedObj.rotation}°
-                            </label>
+              {/* Path Pattern Controls */}
+              {viewMode === 'path' && (
+                <div className="space-y-6 mb-6">
+                  {/* Pattern Mode Toggle */}
+                  <div>
+                    <label className="block text-sm font-medium text-white/80 mb-3">Path Mode</label>
+                    <div className="flex bg-black/40 rounded-xl p-1 border border-white/10">
+                      <button
+                        onClick={() => setPatternMode(false)}
+                        className={`px-4 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${!patternMode
+                          ? 'bg-white/20 text-white shadow-lg'
+                          : 'text-white/60 hover:text-white/80'
+                          }`}
+                      >
+                        Manual Points
+                      </button>
+                      <button
+                        onClick={() => setPatternMode(true)}
+                        className={`px-4 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${patternMode
+                          ? 'bg-white/20 text-white shadow-lg'
+                          : 'text-white/60 hover:text-white/80'
+                          }`}
+                      >
+                        Pattern Areas
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Path Length Configuration */}
+                  {!patternMode && (
+                    <div className="space-y-4 p-4 bg-blue-900/20 rounded-lg border border-blue-400/20">
+                      <h4 className="text-blue-100 font-medium mb-3">Path Length Configuration</h4>
+
+                      {/* Total Length & Controls */}
+                      <div className="flex items-center gap-4">
+                        <div className="flex-1">
+                          <label className="block text-xs font-medium text-blue-200 mb-1">
+                            Total Tube Length
+                          </label>
+                          <div className="flex items-center gap-2">
                             <input
-                              type="range"
-                              min={-180}
-                              max={180}
-                              step={5}
-                              value={selectedObj.rotation}
-                              onChange={(e) => updateObject({ rotation: parseInt(e.target.value) })}
-                              className="w-full h-2 bg-black/40 rounded-lg appearance-none cursor-pointer slider"
+                              type="number"
+                              className="input-field w-20 text-center"
+                              value={editingTotalLength !== null ? editingTotalLength : canvasTubeLengthCm}
+                              min={1}
+                              max={1000}
+                              step={1}
+                              onChange={(e) => {
+                                const value = e.target.value;
+                                setEditingTotalLength(value);
+                              }}
+                              onFocus={(e) => {
+                                setEditingTotalLength(e.target.value);
+                              }}
+                              onBlur={(e) => {
+                                const value = e.target.value;
+                                if (value === '' || isNaN(parseInt(value))) {
+                                  setCanvasTubeLengthCm(30);
+                                } else {
+                                  const v = parseInt(value);
+                                  setCanvasTubeLengthCm(clamp(v, 1, 1000));
+                                }
+                                setEditingTotalLength(null);
+                              }}
                             />
+                            <span className="text-white/60 text-sm">cm</span>
                           </div>
                         </div>
-                      );
-                    })()}
-                  </div>
-                )}
+                        <div className="flex flex-col gap-2">
+                          <label className="flex items-center gap-2 text-white/80 text-xs">
+                            <input
+                              type="checkbox"
+                              className="accent-blue-500"
+                              checked={showPathGrid}
+                              onChange={(e) => setShowPathGrid(e.target.checked)}
+                            />
+                            Show grid
+                          </label>
+                        </div>
+                      </div>
 
-                {/* Global Settings */}
-                <div className="border-t border-white/10 pt-4">
-                  <h4 className="text-sm font-medium text-white/80 mb-3">Global Settings</h4>
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-xs font-medium text-white/70 mb-1">
-                        Brightness: {contentBrightness.toFixed(1)}
-                      </label>
-                      <input
-                        type="range"
-                        min={0.1}
-                        max={2.0}
-                        step={0.1}
-                        value={contentBrightness}
-                        onChange={(e) => setContentBrightness(parseFloat(e.target.value))}
-                        className="w-full h-2 bg-black/40 rounded-lg appearance-none cursor-pointer slider"
-                      />
+                      {/* Segment List */}
+                      {points.length >= 2 && (
+                        <div>
+                          <label className="block text-xs font-medium text-blue-200 mb-2">
+                            Segments (Point Pairs)
+                          </label>
+                          <div className="space-y-2 max-h-48 overflow-y-auto">
+                            {pathSegmentLengths.map((length, idx) => (
+                              <div key={idx} className="flex items-center gap-2 text-sm">
+                                <span className="text-white/60 w-24">Seg {idx + 1} (P{idx}→P{idx + 1}):</span>
+                                <input
+                                  type="number"
+                                  className="input-field w-16 text-center text-xs"
+                                  value={editingSegmentLengths[idx] !== undefined ? editingSegmentLengths[idx] : length.toFixed(0)}
+                                  min={1}
+                                  max={1000}
+                                  step={1}
+                                  onChange={(e) => {
+                                    const value = e.target.value;
+                                    setEditingSegmentLengths(prev => ({ ...prev, [idx]: value }));
+                                  }}
+                                  onFocus={(e) => {
+                                    setEditingSegmentLengths(prev => ({ ...prev, [idx]: e.target.value }));
+                                  }}
+                                  onBlur={(e) => {
+                                    const value = e.target.value;
+                                    if (value === '' || isNaN(parseFloat(value))) {
+                                      // Restore to previous value
+                                      const newLengths = [...pathSegmentLengths];
+                                      newLengths[idx] = Math.max(1, length);
+                                      setPathSegmentLengths(newLengths);
+                                    } else {
+                                      const newLength = parseFloat(value);
+                                      if (newLength > 0) {
+                                        const newLengths = [...pathSegmentLengths];
+                                        // Always round to 1cm increments
+                                        const snappedLength = Math.round(newLength);
+                                        newLengths[idx] = Math.max(1, snappedLength);
+                                        setPathSegmentLengths(newLengths);
+                                      }
+                                    }
+                                    // Clear editing state
+                                    setEditingSegmentLengths(prev => {
+                                      const next = { ...prev };
+                                      delete next[idx];
+                                      return next;
+                                    });
+                                  }}
+                                />
+                                <span className="text-white/40 text-xs">cm</span>
+                              </div>
+                            ))}
+                          </div>
+
+                          {/* Total Length Check */}
+                          <div className="mt-3 pt-3 border-t border-blue-400/20">
+                            <div className="flex items-center justify-between text-sm">
+                              <span className="text-blue-200">Total:</span>
+                              <span className={`font-medium ${Math.abs(pathSegmentLengths.reduce((sum, len) => sum + len, 0) - canvasTubeLengthCm) < 0.1
+                                ? 'text-green-400'
+                                : 'text-yellow-400'
+                                }`}>
+                                {pathSegmentLengths.reduce((sum, len) => sum + len, 0).toFixed(1)} cm
+                                {Math.abs(pathSegmentLengths.reduce((sum, len) => sum + len, 0) - canvasTubeLengthCm) < 0.1 ? ' ✓' : ' ⚠'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
+                  )}
+
+                  {/* Pattern Type Selection */}
+                  {patternMode && (
                     <div>
-                      <label className="block text-xs font-medium text-white/70 mb-1">
-                        Contrast: {contentContrast.toFixed(1)}
-                      </label>
-                      <input
-                        type="range"
-                        min={0.5}
-                        max={2.0}
-                        step={0.1}
-                        value={contentContrast}
-                        onChange={(e) => setContentContrast(parseFloat(e.target.value))}
-                        className="w-full h-2 bg-black/40 rounded-lg appearance-none cursor-pointer slider"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Path Pattern Controls */}
-            {viewMode === 'path' && (
-              <div className="space-y-6 mb-6">
-                {/* Pattern Mode Toggle */}
-                <div>
-                  <label className="block text-sm font-medium text-white/80 mb-3">Path Mode</label>
-                  <div className="flex bg-black/40 rounded-xl p-1 border border-white/10">
-                    <button
-                      onClick={() => setPatternMode(false)}
-                      className={`px-4 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${
-                        !patternMode
-                          ? 'bg-white/20 text-white shadow-lg'
-                          : 'text-white/60 hover:text-white/80'
-                      }`}
-                    >
-                      Manual Points
-                    </button>
-                    <button
-                      onClick={() => setPatternMode(true)}
-                      className={`px-4 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${
-                        patternMode
-                          ? 'bg-white/20 text-white shadow-lg'
-                          : 'text-white/60 hover:text-white/80'
-                      }`}
-                    >
-                      Pattern Areas
-                    </button>
-                  </div>
-                </div>
-
-                {/* Pattern Type Selection */}
-                {patternMode && (
-                  <div>
-                    <label className="block text-sm font-medium text-white/80 mb-3">Pattern Type</label>
-                    <div className="grid grid-cols-1 gap-2">
+                      <label className="block text-sm font-medium text-white/80 mb-3">Pattern Type</label>
+                      <div className="grid grid-cols-1 gap-2">
                         <button
-                        onClick={() => setSelectedPatternType('parallel')}
-                          className={`px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${
-                          selectedPatternType === 'parallel'
-                              ? 'bg-white/20 text-white border border-white/30'
-                              : 'bg-black/40 text-white/60 border border-white/10 hover:bg-black/60 hover:text-white/80'
-                          }`}
+                          onClick={() => setSelectedPatternType('parallel')}
+                          className={`px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${selectedPatternType === 'parallel'
+                            ? 'bg-white/20 text-white border border-white/30'
+                            : 'bg-black/40 text-white/60 border border-white/10 hover:bg-black/60 hover:text-white/80'
+                            }`}
                         >
                           <div className="flex items-center gap-2">
-                          <span>||</span>
-                          <span>Parallel</span>
+                            <span>||</span>
+                            <span>Parallel</span>
                           </div>
                         </button>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {/* Pattern Parameters */}
-                {patternMode && (
-                  <div className="border-t border-white/10 pt-4">
+                  {/* Pattern Parameters */}
+                  {patternMode && (
+                    <div className="border-t border-white/10 pt-4">
                       <h4 className="text-sm font-medium text-white/80 mb-3">Pattern Parameters</h4>
                       <div className="space-y-4">
+                        {/* Orientation */}
+                        <div>
+                          <label className="block text-xs font-medium text-white/70 mb-1">Orientation</label>
+                          <div className="flex bg-black/40 rounded-xl p-1 border border-white/10 w-fit">
+                            <button
+                              onClick={() => setPatternParams(prev => ({ ...prev, orientation: 'vertical' }))}
+                              className={`px-3 py-1 rounded-lg text-xs font-medium transition-all duration-200 ${patternParams.orientation === 'vertical' ? 'bg-white/20 text-white' : 'text-white/60 hover:text-white/80'}`}
+                            >Vertical</button>
+                            <button
+                              onClick={() => setPatternParams(prev => ({ ...prev, orientation: 'horizontal' }))}
+                              className={`px-3 py-1 rounded-lg text-xs font-medium transition-all duration-200 ${patternParams.orientation === 'horizontal' ? 'bg-white/20 text-white' : 'text-white/60 hover:text-white/80'}`}
+                            >Horizontal</button>
+                          </div>
+                        </div>
                         {/* Instructions */}
                         <div className="text-xs text-white/60 bg-black/20 p-3 rounded-lg">
-                          <p>1. キャンバスをクリックして始点を設定</p>
-                          <p>2. 再度クリックして終点を設定</p>
-                          <p>3. パラメータを調整してパターンを生成</p>
-                          <p>4. 黄色の点が制御点、白い線がチューブ</p>
-                          {selectedPatternType === 'zigzag' && <p>5. Zigzag: 上下に折り返すパターン</p>}
-                          {selectedPatternType === 'parallel' && <p>5. Parallel: 始点と終点の間を折り返し数で分割し、上下に交互に点を打つ</p>}
-                          {selectedPatternType === 'wave' && <p>5. Wave: 波状パターン</p>}
+                          <p>1. Click on the canvas to set the start point</p>
+                          <p>2. Click again to set the end point</p>
+                          <p>3. Adjust parameters to generate the pattern</p>
+                          <p>4. Yellow dots are control points, white line is the tube</p>
+                          {selectedPatternType === 'zigzag' && <p>5. Zigzag: Alternating folds up and down</p>}
+                          {selectedPatternType === 'parallel' && <p>5. Parallel: Divide between start and end by fold count and alternate top/bottom</p>}
+                          {selectedPatternType === 'wave' && <p>5. Wave: Sinusoidal pattern</p>}
                         </div>
 
                         {/* Fold Count (for parallel pattern only) */}
                         {selectedPatternType === 'parallel' && (
                           <div>
                             <label className="block text-xs font-medium text-white/70 mb-1">
-                             Folds: {patternParams.topFolds}
+                              Folds: {patternParams.topFolds}
                             </label>
                             <input
                               type="range"
@@ -3139,12 +4076,7 @@ export default function TubeDropDisplayMVP() {
                               >
                                 Apply 15cm Margins
                               </button>
-                              <button
-                                onClick={generateThirtyVerticalTubes}
-                                className="px-3 py-2 rounded bg-white/10 text-white/80 border border-white/20 hover:bg-white/20 text-xs"
-                              >
-                                Generate 30 Vertical Tubes
-                              </button>
+                              {/* 30本生成ボタンは削除 */}
                             </div>
                           </div>
                         )}
@@ -3152,7 +4084,7 @@ export default function TubeDropDisplayMVP() {
                         {/* Tube Spacing (Physical) */}
                         <div>
                           <label className="block text-xs font-medium text-white/70 mb-1">
-                           Tube Spacing: {physicalPatternParams.tubeSpacingMm.toFixed(1)}mm
+                            Tube Spacing: {physicalPatternParams.tubeSpacingMm.toFixed(1)}mm
                           </label>
                           <input
                             type="range"
@@ -3165,13 +4097,13 @@ export default function TubeDropDisplayMVP() {
                           />
                         </div>
                         {/* Remove wave-specific params */}
-                            </div>
-                            </div>
-                )}
-              </div>
-            )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
-          </section>
+            </section>
 
           </div>
           {importedSteps && importedSteps.length > 0 && (
@@ -3183,147 +4115,143 @@ export default function TubeDropDisplayMVP() {
           {/* Right Side - Canvas */}
           <div className="flex-1 space-y-6">
             <section className="canvas-container">
-          <div className="flex items-center justify-between mb-4">
-            <div className="flex items-center gap-6">
-              <div className="flex items-center gap-3">
-                <div className="w-3 h-3 bg-white/60 rounded-full" />
-                <h3 className="text-lg font-semibold text-white/90">
-                  {viewMode === 'content' ? 'Content Editor' : viewMode === 'path' ? 'Path Editor' : 'Display View'}
-                </h3>
-              </div>
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center gap-6">
+                  <div className="flex items-center gap-3">
+                    <div className="w-3 h-3 bg-white/60 rounded-full" />
+                    <h3 className="text-lg font-semibold text-white/90">
+                      {viewMode === 'content' ? 'Content Editor' : viewMode === 'path' ? 'Path Editor' : 'Display View'}
+                    </h3>
+                  </div>
 
-              {/* Mode Switcher */}
-              <div className="flex items-center gap-2">
-                <span className="text-white/60 text-sm font-medium">Mode:</span>
-                <div className="flex bg-black/40 rounded-xl p-1 border border-white/10">
-                  <button
-                    onClick={() => setViewMode('content')}
-                    className={`px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${
-                      viewMode === 'content'
-                        ? 'bg-white/20 text-white shadow-lg'
-                        : 'text-white/60 hover:text-white/80'
-                    }`}
-                  >
-                    Content
-                  </button>
-                  <button
-                    onClick={() => setViewMode('path')}
-                    className={`px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${
-                      viewMode === 'path'
-                        ? 'bg-white/20 text-white shadow-lg'
-                        : 'text-white/60 hover:text-white/80'
-                    }`}
-                  >
-                    Path
-                  </button>
-                  <button
-                    onClick={() => setViewMode('display')}
-                    className={`px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${
-                      viewMode === 'display'
-                        ? 'bg-white/20 text-white shadow-lg'
-                        : 'text-white/60 hover:text-white/80'
-                    }`}
-                  >
-                    Display
-                  </button>
+                  {/* Mode Switcher */}
+                  <div className="flex items-center gap-2">
+                    <span className="text-white/60 text-sm font-medium">Mode:</span>
+                    <div className="flex bg-black/40 rounded-xl p-1 border border-white/10">
+                      <button
+                        onClick={() => setViewMode('content')}
+                        className={`px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${viewMode === 'content'
+                          ? 'bg-white/20 text-white shadow-lg'
+                          : 'text-white/60 hover:text-white/80'
+                          }`}
+                      >
+                        Content
+                      </button>
+                      <button
+                        onClick={() => setViewMode('path')}
+                        className={`px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${viewMode === 'path'
+                          ? 'bg-white/20 text-white shadow-lg'
+                          : 'text-white/60 hover:text-white/80'
+                          }`}
+                      >
+                        Path
+                      </button>
+                      <button
+                        onClick={() => setViewMode('display')}
+                        className={`px-3 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${viewMode === 'display'
+                          ? 'bg-white/20 text-white shadow-lg'
+                          : 'text-white/60 hover:text-white/80'
+                          }`}
+                      >
+                        Display
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-4">
+                  {/* Quick WS Actions */}
+                  <div className="flex items-center gap-2">
+                    {/* Hidden file input for import */}
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="application/json"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        const file = e.target.files && e.target.files[0];
+                        if (file) handleImportJsonFile(file);
+                        if (e.target) e.target.value = '';
+                      }}
+                    />
+                    <button
+                      onClick={() => fileInputRef.current?.click()}
+                      className="px-4 py-2 rounded-lg bg-white/10 text-white/80 border border-white/20 hover:bg-white/20 text-sm font-medium transition-colors"
+                      title="Import pattern JSON"
+                    >
+                      Import JSON
+                    </button>
+                    <button
+                      onClick={sendImportedPattern}
+                      disabled={!importedSteps || importedSteps.length === 0}
+                      className={`px-4 py-2 rounded-lg text-sm font-medium border transition-colors ${(!importedSteps || importedSteps.length === 0) ? 'bg-white/10 text-white/40 border-white/10 cursor-not-allowed' : 'bg-white/20 text-white border-white/30 hover:bg-white/30'}`}
+                      title="Send imported steps to device"
+                    >
+                      Send Imported
+                    </button>
+                    <button
+                      onClick={sendClear}
+                      className="px-4 py-2 rounded-lg bg-white/10 text-white/80 border border-white/20 hover:bg-white/20 text-sm font-medium transition-colors"
+                      title="Clear pattern buffer"
+                    >
+                      Clear
+                    </button>
+                    <button
+                      onClick={sendPattern}
+                      className="px-4 py-2 rounded-lg bg-white/20 text-white border border-white/30 hover:bg-white/30 text-sm font-medium transition-colors"
+                      title="Send pattern to device"
+                    >
+                      Send Pattern
+                    </button>
+                    {/* Execute button removed to simplify flow (Import/Send/Start) */}
+                    <button
+                      onClick={sendStart}
+                      className="px-4 py-2 rounded-lg bg-emerald-600/40 text-emerald-100 border border-emerald-400/30 hover:bg-emerald-600/60 text-sm font-medium transition-colors"
+                      title="Start pattern execution"
+                    >
+                      Start
+                    </button>
+                    <button
+                      onClick={sendStop}
+                      className="px-4 py-2 rounded-lg bg-rose-600/40 text-rose-100 border border-rose-400/30 hover:bg-rose-600/60 text-sm font-medium transition-colors"
+                      title="Stop pattern execution"
+                    >
+                      Stop
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-            <div className="flex items-center gap-4">
-              {/* Quick WS Actions */}
-              <div className="flex items-center gap-2">
-                {/* Hidden file input for import */}
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="application/json"
-                  style={{ display: 'none' }}
-                  onChange={(e) => {
-                    const file = e.target.files && e.target.files[0];
-                    if (file) handleImportJsonFile(file);
-                    if (e.target) e.target.value = '';
-                  }}
-                />
-                <button
-                  onClick={() => fileInputRef.current?.click()}
-                  className="px-4 py-2 rounded-lg bg-white/10 text-white/80 border border-white/20 hover:bg-white/20 text-sm font-medium transition-colors"
-                  title="Import pattern JSON"
-                >
-                  Import JSON
-                </button>
-                <button
-                  onClick={sendImportedPattern}
-                  disabled={!importedSteps || importedSteps.length === 0}
-                  className={`px-4 py-2 rounded-lg text-sm font-medium border transition-colors ${(!importedSteps || importedSteps.length === 0) ? 'bg-white/10 text-white/40 border-white/10 cursor-not-allowed' : 'bg-white/20 text-white border-white/30 hover:bg-white/30'}`}
-                  title="Send imported steps to device"
-                >
-                  Send Imported
-                </button>
-                <button
-                  onClick={sendClear}
-                  className="px-4 py-2 rounded-lg bg-white/10 text-white/80 border border-white/20 hover:bg-white/20 text-sm font-medium transition-colors"
-                  title="Clear pattern buffer"
-                >
-                  Clear
-                </button>
-                <button
-                  onClick={sendPattern}
-                  className="px-4 py-2 rounded-lg bg-white/20 text-white border border-white/30 hover:bg-white/30 text-sm font-medium transition-colors"
-                  title="Send pattern to device"
-                >
-                  Send Pattern
-                </button>
-                {/* Execute button removed to simplify flow (Import/Send/Start) */}
-                <button
-                  onClick={sendStart}
-                  className="px-4 py-2 rounded-lg bg-emerald-600/40 text-emerald-100 border border-emerald-400/30 hover:bg-emerald-600/60 text-sm font-medium transition-colors"
-                  title="Start pattern execution"
-                >
-                  Start
-                </button>
-                <button
-                  onClick={sendStop}
-                  className="px-4 py-2 rounded-lg bg-rose-600/40 text-rose-100 border border-rose-400/30 hover:bg-rose-600/60 text-sm font-medium transition-colors"
-                  title="Stop pattern execution"
-                >
-                  Stop
-                </button>
+              <div className="text-sm text-white/60 mb-4">
+                {viewMode === 'content' && 'Select tools to add objects • Click to select/drag • Double-click text to edit • Right-click to delete'}
+                {viewMode === 'path' && (
+                  patternMode
+                    ? 'Click to create pattern area • Drag to move • Right-click to delete'
+                    : 'Click to add points • Drag to move • Right-click to delete'
+                )}
+                {viewMode === 'display' && 'View the final droplet rendering result'}
               </div>
-            </div>
-          </div>
-          <div className="text-sm text-white/60 mb-4">
-            {viewMode === 'content' && 'Select tools to add objects • Click to select/drag • Double-click text to edit • Right-click to delete'}
-            {viewMode === 'path' && (
-              patternMode
-                ? 'Click to create pattern area • Drag to move • Right-click to delete'
-                : 'Click to add points • Drag to move • Right-click to delete'
-            )}
-            {viewMode === 'display' && 'View the final droplet rendering result'}
-          </div>
-           <canvas
-             ref={mainCanvasRef}
-             width={canvasW}
-             height={canvasH}
-             onPointerDown={viewMode === 'path' || viewMode === 'content' ? onPointerDown : undefined}
-             onPointerMove={viewMode === 'path' || viewMode === 'content' ? onPointerMove : undefined}
-             onPointerUp={viewMode === 'path' || viewMode === 'content' ? onPointerUp : undefined}
-             onPointerLeave={viewMode === 'path' || viewMode === 'content' ? onPointerLeave : undefined}
-             onContextMenu={viewMode === 'path' || viewMode === 'content' ? onContextMenu : undefined}
-             onDoubleClick={viewMode === 'content' ? onDoubleClick : undefined}
-             className={`w-full rounded-xl bg-black/40 border border-white/10 select-none shadow-2xl ${
-               viewMode === 'path' ? 'cursor-crosshair' :
-               viewMode === 'content' ? (toolMode === 'select' ? 'cursor-default' : 'cursor-crosshair') :
-               'cursor-default'
-             }`}
-             style={{
-               touchAction: 'none',
-               cursor: resizeHandle ?
-                 (resizeHandle.includes('nw') || resizeHandle.includes('se') ? 'nw-resize' :
-                  resizeHandle.includes('ne') || resizeHandle.includes('sw') ? 'ne-resize' :
-                  resizeHandle.includes('n') || resizeHandle.includes('s') ? 'ns-resize' :
-                  'ew-resize') : undefined
-             }}
-           />
+              <canvas
+                ref={mainCanvasRef}
+                width={canvasW}
+                height={canvasH}
+                onPointerDown={viewMode === 'path' || viewMode === 'content' ? onPointerDown : undefined}
+                onPointerMove={viewMode === 'path' || viewMode === 'content' ? onPointerMove : undefined}
+                onPointerUp={viewMode === 'path' || viewMode === 'content' ? onPointerUp : undefined}
+                onPointerLeave={viewMode === 'path' || viewMode === 'content' ? onPointerLeave : undefined}
+                onContextMenu={viewMode === 'path' || viewMode === 'content' ? onContextMenu : undefined}
+                onDoubleClick={viewMode === 'content' ? onDoubleClick : undefined}
+                className={`w-full rounded-xl bg-black/40 border border-white/10 select-none shadow-2xl ${viewMode === 'path' ? 'cursor-crosshair' :
+                  viewMode === 'content' ? (toolMode === 'select' ? 'cursor-default' : 'cursor-crosshair') :
+                    'cursor-default'
+                  }`}
+                style={{
+                  touchAction: 'none',
+                  cursor: resizeHandle ?
+                    (resizeHandle.includes('nw') || resizeHandle.includes('se') ? 'nw-resize' :
+                      resizeHandle.includes('ne') || resizeHandle.includes('sw') ? 'ne-resize' :
+                        resizeHandle.includes('n') || resizeHandle.includes('s') ? 'ns-resize' :
+                          'ew-resize') : undefined
+                }}
+              />
 
             </section>
           </div>
@@ -3369,6 +4297,126 @@ export default function TubeDropDisplayMVP() {
           </div>
         </section>
 
+        {/* Display View - Calibration Only */}
+        {viewMode === 'display' && (
+          <section className="canvas-container mt-6">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-3 h-3 bg-white/60 rounded-full" />
+              <h3 className="text-lg font-semibold text-white/90">Calibration</h3>
+            </div>
+
+            {/* Calibration Panel */}
+            <div className="p-4 bg-purple-900/20 rounded-lg border border-purple-400/20">
+              <h4 className="text-purple-100 font-medium mb-3">EHD Calibration Parameters</h4>
+              <div className="grid grid-cols-2 gap-6">
+                <div>
+                  <h5 className="text-purple-200 text-sm font-medium mb-2">Dense (Level 10)</h5>
+                  <div className="space-y-2">
+                    <div>
+                      <label className="block text-purple-300 text-xs mb-1">CH0 (%)</label>
+                      <input
+                        type="number"
+                        className="input-field w-full text-sm"
+                        value={calibrationParams.denseCh0}
+                        min={0}
+                        max={100}
+                        onChange={(e) => setCalibrationParams(p => ({ ...p, denseCh0: parseInt(e.target.value) || 0 }))}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-purple-300 text-xs mb-1">Duration Base (ms)</label>
+                      <input
+                        type="number"
+                        className="input-field w-full text-sm"
+                        value={calibrationParams.denseDuration}
+                        min={100}
+                        max={10000}
+                        onChange={(e) => setCalibrationParams(p => ({ ...p, denseDuration: parseInt(e.target.value) || 100 }))}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-purple-300 text-xs mb-1">Resistance Factor</label>
+                      <input
+                        type="number"
+                        className="input-field w-full text-sm"
+                        value={calibrationParams.denseResistance}
+                        min={0}
+                        max={1}
+                        step={0.001}
+                        onChange={(e) => setCalibrationParams(p => ({ ...p, denseResistance: parseFloat(e.target.value) || 0 }))}
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div>
+                  <h5 className="text-purple-200 text-sm font-medium mb-2">Sparse (Level 1)</h5>
+                  <div className="space-y-2">
+                    <div>
+                      <label className="block text-purple-300 text-xs mb-1">CH0 (%)</label>
+                      <input
+                        type="number"
+                        className="input-field w-full text-sm"
+                        value={calibrationParams.sparseCh0}
+                        min={0}
+                        max={100}
+                        onChange={(e) => setCalibrationParams(p => ({ ...p, sparseCh0: parseInt(e.target.value) || 0 }))}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-purple-300 text-xs mb-1">Duration Base (ms)</label>
+                      <input
+                        type="number"
+                        className="input-field w-full text-sm"
+                        value={calibrationParams.sparseDuration}
+                        min={100}
+                        max={10000}
+                        onChange={(e) => setCalibrationParams(p => ({ ...p, sparseDuration: parseInt(e.target.value) || 100 }))}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-purple-300 text-xs mb-1">Resistance Factor</label>
+                      <input
+                        type="number"
+                        className="input-field w-full text-sm"
+                        value={calibrationParams.sparseResistance}
+                        min={0}
+                        max={1}
+                        step={0.001}
+                        onChange={(e) => setCalibrationParams(p => ({ ...p, sparseResistance: parseFloat(e.target.value) || 0 }))}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div className="mt-4 grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-purple-300 text-xs mb-1">CH1 (%) - Common</label>
+                  <input
+                    type="number"
+                    className="input-field w-full text-sm"
+                    value={calibrationParams.ch1}
+                    min={0}
+                    max={100}
+                    onChange={(e) => setCalibrationParams(p => ({ ...p, ch1: parseInt(e.target.value) || 0 }))}
+                  />
+                </div>
+                <div>
+                  <label className="block text-purple-300 text-xs mb-1">Feed Speed (mm/s)</label>
+                  <input
+                    type="number"
+                    className="input-field w-full text-sm"
+                    value={calibrationParams.feedSpeed}
+                    min={0.1}
+                    max={100}
+                    step={0.1}
+                    onChange={(e) => setCalibrationParams(p => ({ ...p, feedSpeed: parseFloat(e.target.value) || 0.1 }))}
+                  />
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
         {/* Direct Schedule Editor - Below Tube Visualization */}
         <section className="canvas-container mt-6">
           <div className="flex items-center justify-between mb-4">
@@ -3391,26 +4439,28 @@ export default function TubeDropDisplayMVP() {
                 <input
                   type="number"
                   className="input-field w-20 text-center"
-                  value={manualTubeLengthCm}
+                  value={editingManualTubeLength !== null ? editingManualTubeLength : manualTubeLengthCm}
                   min={1}
                   max={1000}
                   step={1}
                   onChange={(e) => {
-                    const value = e.target.value;
-                    if (value === '') {
-                      // 空の場合は何もしない（ユーザーが入力中）
-                      return;
-                    }
-                    const numValue = parseFloat(value);
-                    if (!isNaN(numValue)) {
-                      setManualTubeLengthCm(clamp(numValue, 1, 1000));
-                    }
+                    setEditingManualTubeLength(e.target.value);
+                  }}
+                  onFocus={(e) => {
+                    setEditingManualTubeLength(e.target.value);
                   }}
                   onBlur={(e) => {
-                    // フォーカスが外れた時に空の場合はデフォルト値に戻す
-                    if (e.target.value === '') {
-                      setManualTubeLengthCm(10);
+                    const value = e.target.value;
+                    if (value === '' || isNaN(parseInt(value))) {
+                      // Restore to previous value
+                      setManualTubeLengthCm(manualTubeLengthCm);
+                    } else {
+                      const numValue = parseFloat(value);
+                      if (!isNaN(numValue)) {
+                        setManualTubeLengthCm(clamp(numValue, 1, 1000));
+                      }
                     }
+                    setEditingManualTubeLength(null);
                   }}
                   title="Tube length (cm)"
                 />
@@ -3581,14 +4631,19 @@ export default function TubeDropDisplayMVP() {
                       onBlur={(e) => {
                         setIsEditingNumeric(false);
                         if (e.target.value === '') {
+                          // Restore to previous value
+                          const prevValue = manualSegments[manualSelectedIdx].startCm;
                           setManualSegments(arr => arr.map((seg, i) =>
-                            i === manualSelectedIdx ? { ...seg, startCm: 0 } : seg
+                            i === manualSelectedIdx ? { ...seg, startCm: prevValue } : seg
                           ));
                         }
                       }}
                       onChange={(e) => {
                         const value = e.target.value;
-                        if (value === '') return;
+                        if (value === '') {
+                          // Allow empty string for clearing
+                          return;
+                        }
                         const numValue = parseFloat(value);
                         if (!isNaN(numValue)) {
                           const currentEnd = manualSegments[manualSelectedIdx].endCm;
@@ -3631,16 +4686,19 @@ export default function TubeDropDisplayMVP() {
                       onBlur={(e) => {
                         setIsEditingNumeric(false);
                         if (e.target.value === '') {
-                          const currentStart = manualSegments[manualSelectedIdx].startCm;
-                          const minGap = snapToGrid ? 1 : 0.1;
+                          // Restore to previous value
+                          const prevValue = manualSegments[manualSelectedIdx].endCm;
                           setManualSegments(arr => arr.map((seg, i) =>
-                            i === manualSelectedIdx ? { ...seg, endCm: currentStart + minGap } : seg
+                            i === manualSelectedIdx ? { ...seg, endCm: prevValue } : seg
                           ));
                         }
                       }}
                       onChange={(e) => {
                         const value = e.target.value;
-                        if (value === '') return;
+                        if (value === '') {
+                          // Allow empty string for clearing
+                          return;
+                        }
                         const numValue = parseFloat(value);
                         if (!isNaN(numValue)) {
                           const currentStart = manualSegments[manualSelectedIdx].startCm;

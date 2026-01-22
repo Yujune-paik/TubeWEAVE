@@ -1,26 +1,36 @@
 {
-  "tubeLengthCm": 71,
+  "tubeLengthCm": 11,
   "segments": [
     {
+      "startCm": 0,
+      "endCm": 1,
+      "densityLevel": 5
+    },
+    {
       "startCm": 4,
-      "endCm": 68,
+      "endCm": 5,
       "densityLevel": 7
     }
   ],
   "ehdSteps": [
     {
-      "ch0": 0,
-      "ch1": 70,
+      "ch0": 90,
+      "ch1": 80,
       "duration": 1000
     },
     {
-      "ch0": 78,
-      "ch1": 70,
-      "duration": 8000
+      "ch0": 0,
+      "ch1": 90,
+      "duration": 1000
+    },
+    {
+      "ch0": 90,
+      "ch1": 80,
+      "duration": 1000
     },
     {
       "ch0": 0,
-      "ch1": 70,
+      "ch1": 80,
       "duration": 1000
     }
   ],
@@ -34,5 +44,5 @@
     "ch1": 70,
     "feedSpeed": 80
   },
-  "timestamp": "2025-09-11T21:12:02.605Z"
+  "timestamp": "2025-09-15T19:04:57.800Z"
 }
